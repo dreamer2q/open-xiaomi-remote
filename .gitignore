@@ -1,0 +1,21 @@
+# Build & distribution artifacts
+.build/
+dist/
+*.app
+*.dmg
+
+# Secrets, runtime configs, logs, sockets
+*.token
+*.bak*
+config.json
+*.jsonl
+*.sock
+
+# Audio debug captures
+*.wav
+
+# Tooling / OS
+.omc/
+.claude/worktrees/
+.DS_Store
+._*

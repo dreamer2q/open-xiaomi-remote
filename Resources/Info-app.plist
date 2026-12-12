@@ -1,0 +1,41 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleIdentifier</key>
+    <string>com.openxiaomiremote.app</string>
+    <key>CFBundleName</key>
+    <string>OpenXiaomiRemote</string>
+    <key>CFBundleDisplayName</key>
+    <string>OpenXiaomiRemote</string>
+    <key>CFBundleExecutable</key>
+    <string>open-xiaomi-remote</string>
+    <key>CFBundleIconFile</key>
+    <string>AppIcon</string>
+    <key>CFBundlePackageType</key>
+    <string>APPL</string>
+    <key>CFBundleShortVersionString</key>
+    <string>@SHORT_VERSION@</string>
+    <key>CFBundleVersion</key>
+    <string>@BUILD_VERSION@</string>
+    <key>LSMinimumSystemVersion</key>
+    <string>14.0</string>
+    <key>LSUIElement</key>
+    <false/>
+    <key>NSBluetoothAlwaysUsageDescription</key>
+    <string>Connect to the Xiaomi Bluetooth Remote and receive voice audio streams.</string>
+    <key>NSLocalNetworkUsageDescription</key>
+    <string>Connect to local or LAN speech-to-text and LLM refinement services.</string>
+    <key>NSAppTransportSecurity</key>
+    <dict>
+        <key>NSAllowsLocalNetworking</key>
+        <true/>
+    </dict>
+    <key>NSSpeechRecognitionUsageDescription</key>
+    <string>Use macOS offline speech recognition as a fallback when no HTTP ASR endpoint is configured.</string>
+    <key>NSMicrophoneUsageDescription</key>
+    <string>Capture voice input from the Mac microphone when triggered via global shortcut.</string>
+    <key>NSHighResolutionCapable</key>
+    <true/>
+</dict>
+</plist>

@@ -1,0 +1,45 @@
+{
+  "version": 10,
+  "settings": {
+    "holdMs": 350,
+    "doubleMs": 250,
+    "deleteAllOnHold": false,
+    "voiceMode": "standalone_asr",
+    "asrEndpoint": "https://api.example.com/api/asr/transcribe",
+    "asrTokenPath": "~/.config/open-xiaomi-remote/asr-api.token",
+    "globalVoiceHotkey": "off",
+    "agentVoiceTrigger": "layer2_voice",
+    "voiceConfirmBeforeSend": true,
+    "defaultVoiceTarget": "desktopAgent",
+    "windowAutoReturn": true,
+    "voiceWaitForReply": false,
+    "asrRefine": {
+      "enabled": true,
+      "endpoint": "https://api.example.com/api/asr/refine",
+      "tokenPath": "~/.config/open-xiaomi-remote/asr-refine.token",
+      "timeoutSeconds": 3.5
+    },
+    "desktopAgent": {
+      "enabled": true,
+      "endpoint": "https://api.example.com/v1/chat/completions",
+      "model": "gpt-4o-mini",
+      "apiKeyPath": "~/.config/open-xiaomi-remote/cua-llm.token",
+      "maxSteps": 8,
+      "timeoutSeconds": 45.0
+    },
+    "customWebhook": {
+      "enabled": false,
+      "endpoint": "https://api.example.com/v1/agent/message",
+      "tokenPath": "~/.config/open-xiaomi-remote/webhook.token",
+      "timeoutSeconds": 15.0
+    }
+  },
+  "profiles": {
+    "global": {
+      "tv": {
+        "tap": { "type": "overlay", "name": "system_menu" },
+        "hold": { "type": "overlay", "name": "app_wheel" }
+      }
+    }
+  }
+}
