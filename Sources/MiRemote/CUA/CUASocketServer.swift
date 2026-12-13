@@ -1,25 +1,29 @@
 import Foundation
 import ApplicationServices
 
-// MARK: - 本地 0600 Unix Domain Socket 服务端 & 客户端（供 CLI / MCP Server 复用）
+// MARK: - 本地 0600 Unix Domain Socket 服务端 & 客户端（供 CLI / 外部 Agent 复用）
 
 final class CUASocketServer: @unchecked Sendable {
     static func defaultSocketPath() -> String {
         FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
-            .appendingPathComponent("OpenXiaomiRemote", isDirectory: true)
+            .appendingPathComponent("MiRemote", isDirectory: true)
             .appendingPathComponent("cua.sock").path
     }
 
     private let path: String
-    private let queue = DispatchQueue(label: "com.openxiaomiremote.cua.socket", qos: .userInitiated)
+    private let queue = DispatchQueue(label: "com.miremote.cua.socket", qos: .userInitiated)
     private var listenFD: Int32 = -1
     private var acceptSource: DispatchSourceRead?
 
     var onStatus: (() -> [String: Any])?
-    var onObserve: (() -> [String: Any])?
+    var onObserve: ((_ includeScreenshot: Bool) -> [String: Any])?
+    /// 后台按窗观察：app / window_id 为可选绑定，二者均空时退回前台默认行为。
+    var onObserveTarget: ((_ app: String?, _ windowId: UInt32?, _ includeScreenshot: Bool) -> [String: Any])?
+    var onListWindows: (() -> [String: Any])?
     var onCancel: (() -> Void)?
     var onRun: ((_ prompt: String, _ completion: @escaping @Sendable (CUAExecutionResult) -> Void) -> Void)?
     var onAct: ((_ action: String, _ args: [String: Any], _ completion: @escaping @Sendable ([String: Any]) -> Void) -> Void)?
+    var onRequestScreenRecording: (() -> [String: Any])?
     var log: ((String) -> Void)?
 
     init(path: String = CUASocketServer.defaultSocketPath()) {
@@ -157,13 +161,44 @@ final class CUASocketServer: @unchecked Sendable {
 
         switch cmd {
         case "status":
-            let payload = onStatus?() ?? ["ok": true, "running": false, "axAuthorized": AXIsProcessTrusted()]
+            let payload = onStatus?() ?? [
+                "ok": true,
+                "running": false,
+                "axAuthorized": AXIsProcessTrusted(),
+                "screenCaptureAuthorized": CGPreflightScreenCaptureAccess()
+            ]
+            sendJSON(payload, to: fd)
+            close(fd)
+
+        case "request_screen_recording":
+            let payload = onRequestScreenRecording?() ?? ["ok": false, "error": "录屏授权处理器未初始化"]
+            sendJSON(payload, to: fd)
+            close(fd)
+
+        case "list_windows":
+            let payload = onListWindows?() ?? ["ok": false, "error": "窗口枚举处理器未初始化"]
             sendJSON(payload, to: fd)
             close(fd)
 
         case "observe":
-            let payload = onObserve?() ?? ["ok": false, "error": "observer 不可用"]
-            sendJSON(payload, to: fd)
+            let includeScreenshot = (req["include_screenshot"] as? Bool)
+                ?? (req["includeScreenshot"] as? Bool)
+                ?? true
+            let rawApp = (req["app"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let app = rawApp?.isEmpty == false ? rawApp : nil
+            let rawWindow = req["window_id"] ?? req["windowId"]
+            let windowId: UInt32? = {
+                if let n = rawWindow as? Int, n >= 0 { return UInt32(n) }
+                if let n = rawWindow as? Double, n >= 0 { return UInt32(n) }
+                if let s = rawWindow as? String, let n = Int(s), n >= 0 { return UInt32(n) }
+                return nil
+            }()
+            var payload: [String: Any]?
+            if app != nil || windowId != nil {
+                payload = onObserveTarget?(app, windowId, includeScreenshot)
+            }
+            let response = payload ?? onObserve?(includeScreenshot) ?? ["ok": false, "error": "observer 不可用"]
+            sendJSON(response, to: fd)
             close(fd)
 
         case "cancel":
@@ -198,6 +233,12 @@ final class CUASocketServer: @unchecked Sendable {
 
         case "act":
             let actionName = (req["action"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            if actionName == "desktop_list_windows" || actionName == "list_windows" {
+                let payload = onListWindows?() ?? ["ok": false, "error": "窗口枚举处理器未初始化"]
+                sendJSON(payload, to: fd)
+                close(fd)
+                return
+            }
             guard !actionName.isEmpty else {
                 sendJSON(["ok": false, "error": "缺少 action"], to: fd)
                 close(fd)
@@ -225,7 +266,20 @@ final class CUASocketServer: @unchecked Sendable {
               var text = String(data: data, encoding: .utf8) else { return }
         text += "\n"
         let bytes = Array(text.utf8)
-        _ = bytes.withUnsafeBytes { write(fd, $0.baseAddress, $0.count) }
+        bytes.withUnsafeBytes { rawBuf in
+            guard let base = rawBuf.baseAddress else { return }
+            var offset = 0
+            while offset < bytes.count {
+                let n = Darwin.write(fd, base.advanced(by: offset), bytes.count - offset)
+                if n > 0 {
+                    offset += n
+                } else if n < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) {
+                    usleep(1000)
+                } else {
+                    break
+                }
+            }
+        }
     }
 }
 
@@ -270,8 +324,8 @@ enum CUASocketClient {
         guard written == outBytes.count else { return nil }
 
         var respData = Data()
-        var chunk = [UInt8](repeating: 0, count: 8192)
-        while respData.count < 512 * 1024 {
+        var chunk = [UInt8](repeating: 0, count: 16384)
+        while respData.count < 4 * 1024 * 1024 {
             let n = read(fd, &chunk, chunk.count)
             if n > 0 {
                 respData.append(contentsOf: chunk[0..<n])

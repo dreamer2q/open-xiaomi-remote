@@ -608,7 +608,7 @@ final class VoiceHUDController {
         syncStateAndPresent()
     }
 
-    func showRecognizing(engineHint: String = "Qwen3-ASR") {
+    func showRecognizing(engineHint: String = "HTTP ASR") {
         dismissWork?.cancel()
         machine.beginTranscribing(engineHint: engineHint)
         syncStateAndPresent()

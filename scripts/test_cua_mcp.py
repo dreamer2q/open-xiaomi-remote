@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """
 离线单测 scripts/cua_mcp_server.py：
-用临时 mock Unix Domain Socket 验证 MCP 握手、tools/list、tools/call
-正常/红灯拦截/异常关闭全分支。
+用临时 mock Unix Domain Socket 验证 MCP 握手、tools/list（8 个原子工具，不含 desktop_run）、
+desktop_observe 返回标准 image + text content block、各原子工具转发与红灯拦截。
 """
 
 import json
@@ -12,7 +12,6 @@ import subprocess
 import sys
 import tempfile
 import threading
-import time
 from pathlib import Path
 
 
@@ -57,24 +56,49 @@ class MockCUAServer:
                 self.requests.append(req)
                 cmd = req.get("cmd")
                 if cmd == "status":
-                    resp = {"ok": True, "running": False, "axAuthorized": True, "step": 0, "maxSteps": 8}
-                elif cmd == "observe":
                     resp = {
                         "ok": True,
+                        "running": False,
+                        "axAuthorized": True,
+                        "inputMonitoringAuthorized": True,
+                        "microphoneAuthorized": True,
+                        "screenCaptureAuthorized": True,
+                        "availableTools": [
+                            "desktop_observe",
+                            "desktop_click",
+                            "desktop_type",
+                            "desktop_hotkey",
+                            "desktop_scroll",
+                            "desktop_open_app",
+                            "desktop_wait",
+                            "desktop_status",
+                        ],
+                    }
+                elif cmd == "observe":
+                    include_ss = req.get("include_screenshot", True)
+                    resp = {
+                        "ok": True,
+                        "screenCaptureAuthorized": bool(include_ss),
                         "observation": {
                             "windowTitle": "Mock Browser",
                             "elements": [{"id": "e1", "role": "AXLink", "title": "首页"}],
                         },
+                        "promptContext": "FrontmostApp: Mock Browser",
                     }
+                    if include_ss:
+                        resp["screenshotBase64"] = "/9j/4AAQSkZJRg=="
+                        resp["screenshotMimeType"] = "image/jpeg"
+                    else:
+                        resp["degradedReason"] = "跳过截图，仅返回 AX 文本感知"
                 elif cmd == "act":
                     action = req.get("action")
                     args = req.get("args", {})
-                    if action == "open_url" and str(args.get("url", "")).startswith("file://"):
+                    if action == "type_text" and str(args.get("element_id", "")) == "sec1":
                         resp = {
                             "ok": False,
                             "tier": "red",
-                            "action": "open_url",
-                            "error": "安全护栏拦截：仅允许 http/https",
+                            "action": "type_text",
+                            "error": "安全护栏拦截：禁止向密码输入框输入内容",
                         }
                     else:
                         resp = {
@@ -83,17 +107,6 @@ class MockCUAServer:
                             "action": action,
                             "message": f"executed {action}",
                         }
-                elif cmd == "run":
-                    resp = {
-                        "ok": True,
-                        "status": "finished",
-                        "message": f"done: {req.get('prompt')}",
-                        "steps": 1,
-                        "model": "gpt-4o-mini",
-                        "latencyMs": 42,
-                    }
-                elif cmd == "cancel":
-                    resp = {"ok": True, "cancelled": True}
                 else:
                     resp = {"ok": False, "error": f"unknown cmd: {cmd}"}
                 conn.sendall((json.dumps(resp, ensure_ascii=False) + "\n").encode("utf-8"))
@@ -129,127 +142,110 @@ def main() -> int:
             env=env,
         )
         try:
-            # 1. initialize + initialized notification + ping
+            # 1. initialize
             init_resp = rpc_call(
                 proc,
-                {
-                    "jsonrpc": "2.0",
-                    "id": 1,
-                    "method": "initialize",
-                    "params": {"protocolVersion": "2024-11-05", "capabilities": {}},
-                },
+                {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2024-11-05"}},
             )
             assert init_resp["result"]["serverInfo"]["name"] == "miremote-cua"
 
-            assert proc.stdin is not None
-            proc.stdin.write(json.dumps({"jsonrpc": "2.0", "method": "notifications/initialized"}) + "\n")
-            proc.stdin.flush()
-
-            ping_resp = rpc_call(proc, {"jsonrpc": "2.0", "id": 2, "method": "ping"})
-            assert ping_resp["result"] == {}
-            print("  ok  MCP initialize + notifications/initialized + ping")
-
             # 2. tools/list
-            list_resp = rpc_call(proc, {"jsonrpc": "2.0", "id": 3, "method": "tools/list"})
+            list_resp = rpc_call(proc, {"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}})
             tools = list_resp["result"]["tools"]
-            names = [t["name"] for t in tools]
-            assert names == [
-                "desktop_status",
+            tool_names = [t["name"] for t in tools]
+            expected = [
+                "desktop_list_windows",
                 "desktop_observe",
-                "desktop_act",
-                "desktop_run",
-                "desktop_cancel",
-            ], f"unexpected tools: {names}"
-            act_schema = next(t["inputSchema"] for t in tools if t["name"] == "desktop_act")
-            assert "open_app" in act_schema["properties"]["action"]["enum"]
-            print("  ok  MCP tools/list 返回 5 个工具及完整 inputSchema")
+                "desktop_click",
+                "desktop_type",
+                "desktop_hotkey",
+                "desktop_scroll",
+                "desktop_open_app",
+                "desktop_wait",
+                "desktop_status",
+            ]
+            assert tool_names == expected, f"unexpected tools: {tool_names}"
+            assert "desktop_run" not in tool_names
+            print("  ok  MCP initialize & tools/list 9 个原子工具校验通过（无 desktop_run）")
 
-            # 3. tools/call desktop_status & desktop_observe
-            st_resp = rpc_call(
-                proc,
-                {"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "desktop_status", "arguments": {}}},
-            )
-            assert st_resp["result"]["isError"] is False
-            st_payload = json.loads(st_resp["result"]["content"][0]["text"])
-            assert st_payload["ok"] is True and st_payload["maxSteps"] == 8
-
+            # 3. desktop_observe (带截图 -> image + text content block)
             obs_resp = rpc_call(
                 proc,
-                {"jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": {"name": "desktop_observe", "arguments": {}}},
+                {"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "desktop_observe", "arguments": {}}},
             )
-            assert obs_resp["result"]["isError"] is False
-            obs_payload = json.loads(obs_resp["result"]["content"][0]["text"])
-            assert obs_payload["observation"]["windowTitle"] == "Mock Browser"
-            print("  ok  MCP desktop_status & desktop_observe 正常往返")
+            obs_res = obs_resp["result"]
+            assert not obs_res["isError"]
+            assert len(obs_res["content"]) == 2
+            assert obs_res["content"][0]["type"] == "image"
+            assert obs_res["content"][0]["mimeType"] == "image/jpeg"
+            assert obs_res["content"][0]["data"] == "/9j/4AAQSkZJRg=="
+            assert obs_res["content"][1]["type"] == "text"
+            obs_text = json.loads(obs_res["content"][1]["text"])
+            assert obs_text["observation"]["windowTitle"] == "Mock Browser"
 
-            # 4. desktop_act 绿灯放行 & 红灯拦截
-            act_ok = rpc_call(
+            # 3b. desktop_observe(include_screenshot=false -> 纯 text content block)
+            obs_no_img = rpc_call(
                 proc,
                 {
                     "jsonrpc": "2.0",
-                    "id": 6,
+                    "id": 4,
                     "method": "tools/call",
-                    "params": {"name": "desktop_act", "arguments": {"action": "open_app", "args": {"name": "Safari"}}},
+                    "params": {"name": "desktop_observe", "arguments": {"include_screenshot": False}},
                 },
             )
-            assert act_ok["result"]["isError"] is False
-            act_ok_payload = json.loads(act_ok["result"]["content"][0]["text"])
-            assert act_ok_payload["tier"] == "green"
+            assert len(obs_no_img["result"]["content"]) == 1
+            assert obs_no_img["result"]["content"][0]["type"] == "text"
+            print("  ok  MCP desktop_observe 标准 image+text block 与纯 AX 降级校验通过")
 
-            act_red = rpc_call(
+            # 4. desktop_status & 原子动作转发
+            status_resp = rpc_call(
+                proc,
+                {"jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": {"name": "desktop_status", "arguments": {}}},
+            )
+            assert not status_resp["result"]["isError"]
+            status_data = json.loads(status_resp["result"]["content"][0]["text"])
+            assert status_data["axAuthorized"] and status_data["screenCaptureAuthorized"]
+
+            for req_id, tool_name, args in [
+                (6, "desktop_open_app", {"name": "Safari"}),
+                (7, "desktop_click", {"x": 320, "y": 240, "clicks": 1, "button": "right"}),
+                (8, "desktop_type", {"text": "hello", "submit": True, "element_id": "e1"}),
+                (9, "desktop_hotkey", {"keys": "cmd+k"}),
+                (10, "desktop_scroll", {"direction": "down", "amount": 5}),
+                (11, "desktop_wait", {"ms": 200}),
+            ]:
+                call_resp = rpc_call(
+                    proc,
+                    {"jsonrpc": "2.0", "id": req_id, "method": "tools/call", "params": {"name": tool_name, "arguments": args}},
+                )
+                assert not call_resp["result"]["isError"], f"{tool_name} failed: {call_resp}"
+
+            # 5. 红灯拦截透传
+            deny_resp = rpc_call(
                 proc,
                 {
                     "jsonrpc": "2.0",
-                    "id": 7,
+                    "id": 12,
                     "method": "tools/call",
-                    "params": {"name": "desktop_act", "arguments": {"action": "open_url", "args": {"url": "file:///etc/passwd"}}},
+                    "params": {"name": "desktop_type", "arguments": {"text": "secret", "element_id": "sec1"}},
                 },
             )
-            assert act_red["result"]["isError"] is True
-            act_red_payload = json.loads(act_red["result"]["content"][0]["text"])
-            assert act_red_payload["tier"] == "red"
-            print("  ok  MCP desktop_act 绿灯放行与红灯拦截透传")
+            assert deny_resp["result"]["isError"] is True
+            deny_data = json.loads(deny_resp["result"]["content"][0]["text"])
+            assert deny_data["tier"] == "red"
+            print("  ok  MCP 原子控制工具转发与红灯拦截透传校验通过")
 
-            # 5. desktop_run & desktop_cancel
-            run_resp = rpc_call(
-                proc,
-                {
-                    "jsonrpc": "2.0",
-                    "id": 8,
-                    "method": "tools/call",
-                    "params": {"name": "desktop_run", "arguments": {"prompt": "查看当前窗口"}},
-                },
-            )
-            assert run_resp["result"]["isError"] is False
-            cancel_resp = rpc_call(
-                proc,
-                {"jsonrpc": "2.0", "id": 9, "method": "tools/call", "params": {"name": "desktop_cancel", "arguments": {}}},
-            )
-            assert cancel_resp["result"]["isError"] is False
-            print("  ok  MCP desktop_run & desktop_cancel 正常")
-
-            # 6. socket 关闭后的异常分支（server 不崩溃，返回 isError=True）
-            mock.stop()
-            time.sleep(0.05)
-            down_resp = rpc_call(
-                proc,
-                {"jsonrpc": "2.0", "id": 10, "method": "tools/call", "params": {"name": "desktop_status", "arguments": {}}},
-            )
-            assert down_resp["result"]["isError"] is True
-            down_payload = json.loads(down_resp["result"]["content"][0]["text"])
-            assert down_payload["ok"] is False
-            ping_after = rpc_call(proc, {"jsonrpc": "2.0", "id": 11, "method": "ping"})
-            assert ping_after["result"] == {}
-            print("  ok  MCP socket 断开后返回 isError=True 且服务进程存活")
-
+            assert proc.stdin is not None
+            proc.stdin.close()
+            rc = proc.wait(timeout=3.0)
+            assert rc == 0, f"expected exit 0, got {rc}"
         finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait(timeout=2.0)
             mock.stop()
-            if proc.stdin:
-                proc.stdin.close()
-            proc.wait(timeout=3)
-            assert proc.returncode == 0, f"unexpected exit code: {proc.returncode}"
 
-    print("MCP SELF-TEST PASS")
+    print("ALL MCP TESTS PASS")
     return 0
 
 

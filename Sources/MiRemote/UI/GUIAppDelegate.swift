@@ -8,17 +8,20 @@ final class GUIAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     private let uiPreview: Bool
     private let showWindowOnLaunch: Bool
+    private let showOnboardingOnLaunch: Bool
     private var services: AppServices?
     private var model: AppModel!
     private var window: NSWindow?
+    private var onboardingController: PermissionOnboardingWindowController?
     private var statusController: StatusItemController?
     private var badgeController: FloatingBadgeController?
     private var overlayCenter: OverlayCenter?
     private var voiceHUD: VoiceHUDController?
 
-    init(uiPreview: Bool, showWindowOnLaunch: Bool = false) {
+    init(uiPreview: Bool, showWindowOnLaunch: Bool = false, showOnboardingOnLaunch: Bool = false) {
         self.uiPreview = uiPreview
         self.showWindowOnLaunch = showWindowOnLaunch
+        self.showOnboardingOnLaunch = showOnboardingOnLaunch
         super.init()
     }
 
@@ -72,6 +75,7 @@ final class GUIAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         // 状态三件套
         statusController = StatusItemController(model: model)
         statusController?.onOpenWindow = { [weak self] in self?.showWindow() }
+        statusController?.onOpenOnboarding = { [weak self] in self?.showOnboarding() }
         statusController?.onQuit = { NSApp.terminate(nil) }
         badgeController = FloatingBadgeController(model: model)
 
@@ -82,15 +86,17 @@ final class GUIAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             services.start()
         }
 
-        let axGranted = EnvironmentCheck.accessibility().state == .granted
-        let imGranted = EnvironmentCheck.inputMonitoring().state == .granted
-        if Self.shouldShowWindowOnLaunch(accessibilityGranted: axGranted,
-                                         inputMonitoringGranted: imGranted,
-                                         showWindowFlag: showWindowOnLaunch,
-                                         uiPreview: uiPreview) {
+        let perms = PermissionManager.snapshot()
+        if uiPreview || showWindowOnLaunch {
             showWindow()
+        } else if PermissionManager.shouldPresentOnboardingOnLaunch(
+            coreAllGranted: perms.coreAllGranted,
+            onboardingFlag: showOnboardingOnLaunch,
+            recentlySkipped: PermissionManager.wasRecentlySkipped()
+        ) {
+            showOnboarding()
         } else {
-            log("权限已就绪，静默驻留菜单栏（可通过菜单栏图标或 --show-window 打开设置）")
+            log("权限已就绪，静默驻留菜单栏（可通过菜单栏图标、--show-window 或 --onboarding 打开引导）")
         }
     }
 
@@ -177,6 +183,13 @@ final class GUIAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     // MARK: 窗口双形态
+
+    private func showOnboarding() {
+        if onboardingController == nil {
+            onboardingController = PermissionOnboardingWindowController()
+        }
+        onboardingController?.show()
+    }
 
     private func showWindow() {
         if window == nil {

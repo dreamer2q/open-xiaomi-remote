@@ -219,7 +219,7 @@ final class ActionRunner: ActionRunning, @unchecked Sendable {
         down.post(tap: .cghidEventTap); up.post(tap: .cghidEventTap)
     }
 
-    /// 供 Big Picture 等捕获态浮层透传系统音量键。
+    /// 供大屏等捕获态浮层透传系统音量键。
     static func adjustVolume(up: Bool) {
         postAuxKey(up ? NX_KEYTYPE_SOUND_UP : NX_KEYTYPE_SOUND_DOWN)
     }

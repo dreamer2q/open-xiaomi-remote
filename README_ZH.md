@@ -1,6 +1,6 @@
 # OpenXiaomiRemote
 
-> 将小米蓝牙语音遥控器变成 macOS 原生 AI 语音与桌面控制（Computer Use）中枢 —— 零第三方 Swift 依赖、本地优先、隐私安全加固。
+> **macOS AI 遥控器与后台安全 Computer Use MCP 通道** —— 将小米蓝牙语音遥控器变成 macOS 原生遥控器，同时为外部 AI Agent（Claude Code、Codex 等）提供**原子化、后台安全的电脑操作工具通道**。零第三方 Swift 依赖、本地优先、隐私加固。本仓刻意**不内置规划器 / 循环**：规划与决策完全交给外部 Agent，仓库只提供可复用系统权限的底层通道。
 
 [English README](README.md) · [开源致谢 (ACKNOWLEDGMENTS.md)](ACKNOWLEDGMENTS.md) · [开源协议 (MIT)](LICENSE)
 
@@ -16,13 +16,16 @@
    - 实时滑窗出字预览、非抢焦点悬浮草稿编辑（支持键盘直接编辑、IME 输入法组合态保护、遥控器左右键切换发送目标）、剪贴板快照保护无痕上屏。
    - 异步 Fail-Open **LLM 语音润色**（`ASRRefiner`），支持遥控器 Menu 键在润色稿与原文间一键切换。
    - 语音发送出口简洁通用：**当前窗口**（`window`）、**桌面助手 / CUA**（`desktopAgent`），以及可选的**自定义 AI Webhook**（`customWebhook`，默认关闭，按需配置 URL + Bearer Token）。
-3. **闭环 Computer Use Agent（桌面助手）**
-   - 深层 macOS Accessibility 感知（`DesktopObserver`），支持 Chromium / Electron DOM 唤醒（`AXEnhancedUserInterface`）、空容器穿透，以及 `AXSecureTextField` 零读取脱敏。
-   - 标准 OpenAI Function Calling（`tools`）规划器，内置状态机 JSON 抽取降级与单步 Self-Repair。
-   - 代码级**三档安全护栏**（Red 硬拒 / Yellow 遥控器确认 / Green 放行）、顶部非抢焦点 HUD、`Back` 一键急停与 `0600` 脱敏审计日志（`cua.jsonl`）。
+3. **原子化 Computer Use 通道 —— 后台安全、不抢键鼠**
+   - **方案 A 纯底层通道**：不内置手写 CUA 循环与规划器；由外部 Agent（如 Claude Code / Codex）经 MCP 驱动工具调用，应用只执行原子化、受护栏约束的操作。外部 Agent 驱动（`ExternalAgentRunner`）只是轻量 CLI 透传。
+   - **路线 2 后台不抢键鼠**：`desktop_list_windows` + ScreenCaptureKit 单窗后台抓图，可定位指定窗口而不激活、不置顶、不动鼠标；AX 语义动作 + `CGEvent.postToPid` 实现后台定向点击 / Unicode 输字 / 快捷键 / 滚动，**零剪贴板污染、不切前台、不动光标**；密码框在图像层涂黑脱敏（绝不读取或记录明文）。
+   - **首次权限引导**：`PermissionManager` + 引导窗口区分核心权限（辅助功能、输入监听）与可选权限（麦克风、屏幕录制），支持系统设置直达、实时轮询；老用户 / 已授权用户**零窗口静默启动**。
+   - 代码级**三档安全护栏**（Red 硬拒 / Yellow 遥控器确认 / Green 放行）、非抢焦点 HUD 与遥控器 `Back` 一键急停。
+   - 单一签名进程复用一套 TCC 授权，覆盖遥控、语音与 MCP 通道，无额外权限弹窗。
 4. **本地 `0600` Unix Socket + 即插即用 MCP Server（`scripts/cua_mcp_server.py`）**
    - 零第三方依赖的 Python 3 stdio MCP Server，桥接外部 AI Agent 与 `~/Library/Application Support/OpenXiaomiRemote/cua.sock`。
-   - 暴露 5 个标准 MCP 工具（`desktop_status`、`desktop_observe`、`desktop_act`、`desktop_run`、`desktop_cancel`），所有调用强制过三档安全护栏且零额外系统权限弹窗。
+   - 暴露 **9 个原子工具**（`desktop_list_windows`、`desktop_observe`、`desktop_click`、`desktop_type`、`desktop_hotkey`、`desktop_scroll`、`desktop_open_app`、`desktop_wait`、`desktop_status`），**无 `desktop_run`**：规划交给外部 Agent。所有调用强制继承应用 TCC 权限并过三档安全护栏，零额外系统权限弹窗。
+
 
 ---
 
@@ -37,16 +40,15 @@
                                  │
           ┌──────────────────────┼──────────────────────┐
           ▼                      ▼                      ▼
-     [当前窗口]             [桌面助手 (CUA)]        [自定义 Webhook]
-   剪贴板快照保护上屏      DesktopObserver (AX)    POST + Bearer Token
-   TextInjector           CUAPlanner (tools)      （默认关闭，按需启用）
-                          CUASafetyGuard (红/黄/绿)
-                          DesktopActuator
+     [当前窗口]          [桌面助手原子通道]          [语音出口]
+   剪贴板快照保护上屏    DesktopObserver(AX+SCK)   外部 Agent 经
+   TextInjector         CUASafetyGuard(红/黄/绿)   MCP/CLI 驱动决策
+                        CUAExecutor(postToPid)
                                  ▲
                                  │ 0600 Unix Socket (cua.sock)
                                  │
                     [scripts/cua_mcp_server.py]
-                    (stdio MCP JSON-RPC 2.0)
+                    (stdio MCP JSON-RPC 2.0 → 由外部 Agent 决定规划)
 ```
 
 ---
@@ -59,7 +61,7 @@
 | **Yellow（确认）** | 弹出 HUD 等待遥控器 `OK` 放行或 `Back` 取消 | 点击发送/提交/删除/支付按钮、高危快捷键（`⌘Q`、`⌘W`、`⌘Delete`） |
 | **Green（放行）** | 直接执行并在 HUD 实时展示进度 | 打开应用、`http(s)://` 跳转、滚动、读取非敏感控件树 |
 
-所需 macOS 系统权限：**蓝牙**、**输入监控**、**辅助功能**（使用离线语音兜底与 Mac 麦克风快捷键时还需**语音识别**与**麦克风**）。
+所需 macOS 系统权限：**蓝牙**、**输入监控**、**辅助功能**为核心；**麦克风**与**屏幕录制**为可选，首次引导一次性授权、实时轮询、直达系统设置；已授权老用户零窗口静默启动。
 
 ---
 
@@ -79,9 +81,9 @@ python3 scripts/test_cua_mcp.py
 
 ```bash
 mkdir -p ~/.config/open-xiaomi-remote
-# 按需创建（仅在启用 HTTP ASR / LLM 润色 / 桌面助手 / Webhook 时需要）
-printf '%s\n' 'YOUR_API_KEY' > ~/.config/open-xiaomi-remote/cua-llm.token
-chmod 600 ~/.config/open-xiaomi-remote/cua-llm.token
+# 按需创建（仅在启用自定义 HTTP ASR / LLM 润色接口时需要）
+printf '%s\n' 'YOUR_API_KEY' > ~/.config/open-xiaomi-remote/asr-api.token
+chmod 600 ~/.config/open-xiaomi-remote/asr-api.token
 ```
 
 ### 3. 打包 `.app`

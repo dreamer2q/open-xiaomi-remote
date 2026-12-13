@@ -21,17 +21,11 @@
     },
     "desktopAgent": {
       "enabled": true,
-      "endpoint": "https://api.example.com/v1/chat/completions",
-      "model": "gpt-4o-mini",
-      "apiKeyPath": "~/.config/open-xiaomi-remote/cua-llm.token",
-      "maxSteps": 8,
-      "timeoutSeconds": 45.0
-    },
-    "customWebhook": {
-      "enabled": false,
-      "endpoint": "https://api.example.com/v1/agent/message",
-      "tokenPath": "~/.config/open-xiaomi-remote/webhook.token",
-      "timeoutSeconds": 15.0
+      "externalAgentCommand": "",
+      "externalAgentArgs": [],
+      "externalAgentModel": "claude",
+      "maxTurns": 30,
+      "timeoutSeconds": 600.0
     }
   },
   "profiles": {

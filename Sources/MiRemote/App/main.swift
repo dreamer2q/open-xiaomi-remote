@@ -19,6 +19,7 @@ var opts = AppServices.Options()
 var cliServiceMode = false
 var uiPreview = false
 var showWindowOnLaunch = false
+var showOnboardingOnLaunch = false
 
 var args = startupArgs
 while let argument = args.first {
@@ -101,6 +102,8 @@ while let argument = args.first {
         uiPreview = true
     case "--show-window":
         showWindowOnLaunch = true
+    case "--onboarding":
+        showOnboardingOnLaunch = true
     case "--config":
         if !args.isEmpty { opts.configPath = args.removeFirst() }
     // 语音触发三件套：既立即生效（--run-action 在参数解析期执行），也记录进 opts，
@@ -163,6 +166,16 @@ while let argument = args.first {
             print(#"{"ok":false,"running":false,"error":"cua.sock 未连接"}"#)
             exit(1)
         }
+    case "--cua-request-screen-recording":
+        if let resp = CUASocketClient.send(payload: ["cmd": "request_screen_recording"], timeoutSeconds: 10),
+           let data = try? JSONSerialization.data(withJSONObject: resp, options: [.prettyPrinted, .sortedKeys]),
+           let text = String(data: data, encoding: .utf8) {
+            print(text)
+            exit((resp["ok"] as? Bool) == true ? 0 : 1)
+        } else {
+            FileHandle.standardError.write("cua.sock 未连接，请先启动已签名的 MiRemote.app\n".data(using: .utf8)!)
+            exit(1)
+        }
     case "--cua-cancel":
         if let resp = CUASocketClient.send(payload: ["cmd": "cancel"], timeoutSeconds: 5),
            let data = try? JSONSerialization.data(withJSONObject: resp, options: [.prettyPrinted, .sortedKeys]),
@@ -192,7 +205,7 @@ while let argument = args.first {
             exit(2)
         }
         let prompt = args.removeFirst()
-        if let resp = CUASocketClient.send(payload: ["cmd": "run", "prompt": prompt], timeoutSeconds: 65) {
+        if let resp = CUASocketClient.send(payload: ["cmd": "run", "prompt": prompt], timeoutSeconds: 630) {
             let ok = (resp["ok"] as? Bool) ?? false
             let msg = (resp["message"] as? String) ?? (resp["error"] as? String) ?? ""
             let model = (resp["model"] as? String) ?? ""
@@ -208,7 +221,7 @@ while let argument = args.first {
             let cfg = DesktopAgentConfig.from(settings: settings)
             let sem = DispatchSemaphore(value: 0)
             let resultBox = OSAllocatedUnfairLock<CUAExecutionResult?>(initialState: nil)
-            DesktopAgentLoop().run(prompt: prompt, config: cfg) { res in
+            ExternalAgentRunner().run(prompt: prompt, config: cfg) { res in
                 resultBox.withLock { $0 = res }
                 sem.signal()
             }
@@ -266,8 +279,8 @@ while let argument = args.first {
         print("miremote --ui-preview        GUI 但不启动引擎（开发验证）")
         print("miremote [--list-audio-devices] [--output <name>] [--wav <path>] [--gain <dB>] [--verbose]")
         print("         [--keys] [--config <path>] [--doubao] [--run-action '<action json>']")
-        print("         [--cua '<prompt>'] [--cua-observe] [--cua-status] [--cua-cancel] [--cua-act '<json>']")
-        print("         [--doctor] [--login-item on|off|status] [--claude-hooks install|uninstall|status]")
+        print("         [--cua '<prompt>'] [--cua-observe] [--cua-status] [--cua-cancel] [--cua-act '<json>'] [--cua-request-screen-recording]")
+        print("         [--doctor] [--onboarding] [--login-item on|off|status] [--claude-hooks install|uninstall|status]")
         exit(0)
     default:
         FileHandle.standardError.write("未知参数: \(argument)\n".data(using: .utf8)!)
@@ -349,7 +362,7 @@ if cliServiceMode && !uiPreview {
 } else {
     let app = NSApplication.shared
     let delegate = MainActor.assumeIsolated {
-        GUIAppDelegate(uiPreview: uiPreview, showWindowOnLaunch: showWindowOnLaunch)
+        GUIAppDelegate(uiPreview: uiPreview, showWindowOnLaunch: showWindowOnLaunch, showOnboardingOnLaunch: showOnboardingOnLaunch)
     }
     app.delegate = delegate
     // 激活策略由 GUIAppDelegate 管理（菜单栏优先形态常驻 .accessory）。

@@ -200,7 +200,7 @@ struct VoiceTriggerRule: Codable, Equatable {
 }
 
 struct MappingConfig: Codable {
-    static let currentVersion = 10  // v10 = TV 单按一键呼出/退出 Big Picture 大屏模式；Home 恢复调度中心
+    static let currentVersion = 10  // v10 = TV 单按一键呼出/退出大屏模式；Home 恢复调度中心
     struct Settings: Codable {
         var holdMs: Int = 350
         /// 双击判定窗口。默认配置存在双击绑定（如 Zoom 预设 TV 双击=摄像头），故必须 >0；
@@ -241,7 +241,7 @@ struct MappingConfig: Codable {
         var voiceWaitForReply: Bool? = nil
         /// 异步 ASR 润色配置（nil = 默认启用，3.5s 超时）
         var asrRefine: ASRRefineSettings? = nil
-        /// 桌面助手（Computer Use Agent）配置
+        /// 桌面助手（Computer Use 底座）配置：内置原子通道 + 外部 Agent CLI 驱动
         var desktopAgent: DesktopAgentSettings? = nil
         /// 可选通用自定义 AI Webhook 配置（默认关闭）
         var customWebhook: CustomWebhookSettings? = nil
@@ -254,11 +254,18 @@ struct MappingConfig: Codable {
     }
     struct DesktopAgentSettings: Codable, Equatable, Sendable {
         var enabled: Bool? = nil
+        /// 旧版内置规划循环字段（保留解码兼容；新架构不再使用）。
         var endpoint: String? = nil
         var model: String? = nil
         var apiKeyPath: String? = nil
         var maxSteps: Int? = nil
         var timeoutSeconds: Double? = nil
+        /// 外部 Agent CLI 命令（nil = 自动探测 claude / codex 等）。
+        var externalAgentCommand: String? = nil
+        var externalAgentArgs: [String]? = nil
+        var externalAgentModel: String? = nil
+        /// 外部 Agent 最大回合数（nil = 30；范围 1...100）。
+        var maxTurns: Int? = nil
     }
     struct CustomWebhookSettings: Codable, Equatable, Sendable {
         var enabled: Bool? = nil

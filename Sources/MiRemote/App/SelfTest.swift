@@ -2001,7 +2001,7 @@ enum SelfTest {
             }
         }
 
-        // CUA-1 ~ CUA-5：桌面助手（AX 感知 + 三档护栏 + 闭环引擎 + 0600 Socket + VoiceTarget.desktopAgent）
+        // CUA-2 ~ CUA-14 & PERM-1：桌面原子底座 + 安全护栏 + 0600 Socket + ExternalAgentRunner + 权限引导
         do {
             final class MockObserver: DesktopObserving {
                 var obs: DesktopObservation
@@ -2011,53 +2011,18 @@ enum SelfTest {
                 }
             }
 
-            final class MockPlanner: CUAPlanning, @unchecked Sendable {
-                var decisions: [CUAPlanDecision]
-                var index = 0
-                var delaySeconds: TimeInterval = 0
-                var cancelledCount = 0
-
-                init(_ decisions: [CUAPlanDecision]) {
-                    self.decisions = decisions
-                }
-
-                func planNextStep(
-                    prompt: String,
-                    step: Int,
-                    maxSteps: Int,
-                    history: [String],
-                    observation: DesktopObservation,
-                    config: DesktopAgentConfig,
-                    completion: @escaping @Sendable (Result<CUAPlanDecision, Error>) -> Void
-                ) -> () -> Void {
-                    let item = index < decisions.count ? decisions[index] : CUAPlanDecision(thought: "done", action: .finish(summary: "ok"), usedModel: "mock-light")
-                    index += 1
-                    if delaySeconds > 0 {
-                        let work = DispatchWorkItem {
-                            completion(.success(item))
-                        }
-                        DispatchQueue.global().asyncAfter(deadline: .now() + delaySeconds, execute: work)
-                        return { [weak self] in
-                            work.cancel()
-                            self?.cancelledCount += 1
-                            completion(.failure(CUAPlanner.PlannerError.cancelled))
-                        }
-                    } else {
-                        completion(.success(item))
-                        return {}
-                    }
-                }
-            }
-
             final class MockActuator: DesktopActuating {
                 var executed: [CUAAction] = []
+                var lastTarget: ActionTarget?
                 func execute(
                     _ action: CUAAction,
+                    target: ActionTarget?,
                     elementRefs: [String: AXUIElement],
                     observation: DesktopObservation,
                     isCancelled: () -> Bool
                 ) -> CUAActionResult {
                     executed.append(action)
+                    lastTarget = target
                     return .success("mock-ok")
                 }
             }
@@ -2085,44 +2050,7 @@ enum SelfTest {
             let tempLog = NSTemporaryDirectory() + "miremote-cua-test-\(UUID().uuidString).jsonl"
             defer { try? FileManager.default.removeItem(atPath: tempLog) }
 
-            // CUA-1: 多步绿灯闭环 (open_app -> click_element -> finish)
-            do {
-                let observer = MockObserver(makeObs())
-                let planner = MockPlanner([
-                    CUAPlanDecision(thought: "open", action: .openApp(name: "Safari"), usedModel: "group/tier-light"),
-                    CUAPlanDecision(thought: "click", action: .clickElement(id: "e1"), usedModel: "group/tier-light"),
-                    CUAPlanDecision(thought: "done", action: .finish(summary: "已打开 Safari 并点击搜索"), usedModel: "group/tier-light")
-                ])
-                let actuator = MockActuator()
-                let loop = DesktopAgentLoop(observer: observer, planner: planner, actuator: actuator, logPath: tempLog, settleSeconds: 0.01)
-
-                let progressBox = OSAllocatedUnfairLock<[CUAProgressEvent]>(initialState: [])
-                let sem = DispatchSemaphore(value: 0)
-                let resultBox = OSAllocatedUnfairLock<CUAExecutionResult?>(initialState: nil)
-                loop.run(
-                    prompt: "打开 Safari 并点搜索",
-                    config: DesktopAgentConfig(maxSteps: 8, timeoutSeconds: 10),
-                    onProgress: { ev in
-                        progressBox.withLock { $0.append(ev) }
-                    },
-                    completion: { res in
-                        resultBox.withLock { $0 = res }
-                        sem.signal()
-                    }
-                )
-                _ = sem.wait(timeout: .now() + 5)
-                let result = resultBox.withLock { $0 }
-                let progressEvents = progressBox.withLock { $0 }
-                expect(result?.ok == true && result?.status == "finished", "CUA-1：多步绿灯闭环成功结束")
-                expect(result?.message == "已打开 Safari 并点击搜索", "CUA-1：返回预期中文 Feedback")
-                expect(actuator.executed == [.openApp(name: "Safari"), .clickElement(id: "e1"), .finish(summary: "已打开 Safari 并点击搜索")],
-                       "CUA-1：执行器按序执行 open_app -> click_element -> finish")
-                expect(progressEvents.contains(where: { if case .started = $0 { return true }; return false }) &&
-                       progressEvents.contains(where: { if case .finished = $0 { return true }; return false }),
-                       "CUA-1：触发 started 与 finished 进度回调")
-            }
-
-            // CUA-2: 红灯硬拒（密码框、SecurityAgent、非 http(s) URL、危险命令）全部拦截且不调用 actuator
+            // CUA-2: 红灯硬拒（密码框、SecurityAgent、非 http(s) URL、危险命令）全部拦截
             do {
                 let secureObs = makeObs(elements: [
                     DesktopElement(id: "e1", role: "AXSecureTextField", title: "密码", description: "", value: "<REDACTED>", centerX: 50, centerY: 50, enabled: true, isSecure: true)
@@ -2141,103 +2069,48 @@ enum SelfTest {
                        "CUA-2：javascript: URL 被 Red 硬拒")
                 expect(CUASafetyGuard.evaluate(action: .typeText(text: "rm -rf /tmp/demo", submit: true), observation: normalObs).tier == .red,
                        "CUA-2：危险命令 rm -rf 被 Red 硬拒")
-
-                let actuator = MockActuator()
-                let planner = MockPlanner([
-                    CUAPlanDecision(thought: "bad", action: .openURL(url: "file:///etc/passwd"), usedModel: "mock")
-                ])
-                let loop = DesktopAgentLoop(observer: MockObserver(normalObs), planner: planner, actuator: actuator, logPath: tempLog, settleSeconds: 0.01)
-                let sem = DispatchSemaphore(value: 0)
-                let resBox = OSAllocatedUnfairLock<CUAExecutionResult?>(initialState: nil)
-                loop.run(prompt: "打开本地文件") { r in resBox.withLock { $0 = r }; sem.signal() }
-                _ = sem.wait(timeout: .now() + 5)
-                let res = resBox.withLock { $0 }
-                expect(res?.ok == false && res?.status == "denied", "CUA-2：闭环返回 denied")
-                expect(actuator.executed.isEmpty, "CUA-2：Red 拦截后零调用 actuator")
             }
 
-            // CUA-3: 黄灯确认（点击「发送」按钮）挂起等待 OK 放行与 Back 取消两条分支
+            // CUA-3: 黄灯确认（点击「发送」按钮）
             do {
                 let sendObs = makeObs(elements: [
                     DesktopElement(id: "e1", role: "AXButton", title: "发送", description: "", value: "", centerX: 200, centerY: 200, enabled: true, isSecure: false)
                 ])
                 expect(CUASafetyGuard.evaluate(action: .clickElement(id: "e1"), observation: sendObs).tier == .yellow,
                        "CUA-3：点击「发送」按钮触发 Yellow 档")
-
-                // 分支 A：OK 放行
-                let actA = MockActuator()
-                let planA = MockPlanner([
-                    CUAPlanDecision(thought: "send", action: .clickElement(id: "e1"), usedModel: "mock"),
-                    CUAPlanDecision(thought: "done", action: .finish(summary: "已发送"), usedModel: "mock")
-                ])
-                let loopA = DesktopAgentLoop(observer: MockObserver(sendObs), planner: planA, actuator: actA, logPath: tempLog, settleSeconds: 0.01)
-                let semA = DispatchSemaphore(value: 0)
-                let resABox = OSAllocatedUnfairLock<CUAExecutionResult?>(initialState: nil)
-                let confirmCalledABox = OSAllocatedUnfairLock<Bool>(initialState: false)
-                loopA.run(
-                    prompt: "点发送",
-                    onConfirm: { _, respond in
-                        confirmCalledABox.withLock { $0 = true }
-                        DispatchQueue.global().asyncAfter(deadline: .now() + 0.02) { respond(true) }
-                    },
-                    completion: { r in resABox.withLock { $0 = r }; semA.signal() }
-                )
-                _ = semA.wait(timeout: .now() + 5)
-                let resA = resABox.withLock { $0 }
-                let confirmCalledA = confirmCalledABox.withLock { $0 }
-                expect(confirmCalledA && resA?.ok == true && actA.executed.contains(.clickElement(id: "e1")),
-                       "CUA-3：黄灯 OK 放行后继续执行 click_element 并完成")
-
-                // 分支 B：Back 取消
-                let actB = MockActuator()
-                let planB = MockPlanner([
-                    CUAPlanDecision(thought: "send", action: .clickElement(id: "e1"), usedModel: "mock")
-                ])
-                let loopB = DesktopAgentLoop(observer: MockObserver(sendObs), planner: planB, actuator: actB, logPath: tempLog, settleSeconds: 0.01)
-                let semB = DispatchSemaphore(value: 0)
-                let resBBox = OSAllocatedUnfairLock<CUAExecutionResult?>(initialState: nil)
-                loopB.run(
-                    prompt: "点发送",
-                    onConfirm: { _, respond in
-                        DispatchQueue.global().asyncAfter(deadline: .now() + 0.02) { respond(false) }
-                    },
-                    completion: { r in resBBox.withLock { $0 = r }; semB.signal() }
-                )
-                _ = semB.wait(timeout: .now() + 5)
-                let resB = resBBox.withLock { $0 }
-                expect(resB?.ok == false && resB?.status == "cancelled" && actB.executed.isEmpty,
-                       "CUA-3：黄灯 Back 取消后停止且不执行 click_element")
             }
 
-            // CUA-4: 运行中 cancel() 立即终止，后续步骤零执行
-            do {
-                let act = MockActuator()
-                let plan = MockPlanner([
-                    CUAPlanDecision(thought: "slow", action: .openApp(name: "Safari"), usedModel: "mock"),
-                    CUAPlanDecision(thought: "never", action: .clickElement(id: "e1"), usedModel: "mock")
-                ])
-                plan.delaySeconds = 0.5
-                let loop = DesktopAgentLoop(observer: MockObserver(makeObs()), planner: plan, actuator: act, logPath: tempLog, settleSeconds: 0.01)
-                let sem = DispatchSemaphore(value: 0)
-                let resBox = OSAllocatedUnfairLock<CUAExecutionResult?>(initialState: nil)
-                loop.run(prompt: "慢任务") { r in resBox.withLock { $0 = r }; sem.signal() }
-                DispatchQueue.global().asyncAfter(deadline: .now() + 0.05) {
-                    loop.cancel()
-                }
-                _ = sem.wait(timeout: .now() + 5)
-                let res = resBox.withLock { $0 }
-                expect(res?.ok == false && res?.status == "cancelled", "CUA-4：运行中 cancel() 立即返回 cancelled")
-                expect(act.executed.isEmpty, "CUA-4：cancel() 后后续步骤零执行")
-            }
-
-            // CUA-5: CUASocketServer 0600 权限 + status/observe/cancel JSON 往返 + VoiceTarget.desktopAgent 路由
+            // CUA-5: CUASocketServer 0600 权限 + status/observe(含截图开关)/cancel JSON 往返 + VoiceTarget.desktopAgent 路由
             do {
                 let sockPath = "/tmp/mr-cua-\(ProcessInfo.processInfo.processIdentifier)-\(Int.random(in: 1000...9999)).sock"
                 let server = CUASocketServer(path: sockPath)
                 var cancelTriggered = false
-                server.onStatus = { ["ok": true, "running": false, "axAuthorized": true, "step": 0, "maxSteps": 8] }
-                server.onObserve = { ["ok": true, "observation": makeObs().toJSONObject()] }
+                server.onStatus = { ["ok": true, "running": false, "axAuthorized": true, "step": 0, "maxTurns": 30] }
+                server.onObserve = { includeScreenshot in
+                    var obj: [String: Any] = ["ok": true, "observation": makeObs().toJSONObject()]
+                    if includeScreenshot {
+                        obj["screenshotBase64"] = "AQID"
+                        obj["screenshotMimeType"] = "image/jpeg"
+                    }
+                    return obj
+                }
                 server.onCancel = { cancelTriggered = true }
+                server.onListWindows = {
+                    ["ok": true, "windows": [
+                        ["window_id": 42, "pid": 999, "app": "TextEdit", "bundle_id": "com.apple.TextEdit",
+                         "title": "未命名", "is_frontmost": false, "on_screen": true]
+                    ]]
+                }
+                server.onObserveTarget = { app, windowId, includeScreenshot in
+                    var obj = makeObs().toJSONObject()
+                    obj["ok"] = true
+                    obj["backgroundTarget"] = [
+                        "app": app ?? "",
+                        "windowId": windowId.map { Int($0) } ?? -1
+                    ]
+                    if includeScreenshot { obj["screenshotBase64"] = "AQID" }
+                    return obj
+                }
                 server.start()
                 defer { server.stop() }
 
@@ -2247,127 +2120,49 @@ enum SelfTest {
                 expect(statOK && perm == 0o600, "CUA-5：CUASocketServer 文件权限为 0600", "perm=\(String(perm, radix: 8))")
 
                 let statusResp = CUASocketClient.send(payload: ["cmd": "status"], socketPath: sockPath, timeoutSeconds: 3)
-                expect((statusResp?["ok"] as? Bool) == true && (statusResp?["maxSteps"] as? Int) == 8,
+                expect((statusResp?["ok"] as? Bool) == true && (statusResp?["maxTurns"] as? Int) == 30,
                        "CUA-5：socket status JSON 往返正确")
 
-                let obsResp = CUASocketClient.send(payload: ["cmd": "observe"], socketPath: sockPath, timeoutSeconds: 3)
+                let obsResp = CUASocketClient.send(payload: ["cmd": "observe", "include_screenshot": true], socketPath: sockPath, timeoutSeconds: 3)
                 let obsDict = obsResp?["observation"] as? [String: Any]
-                expect((obsResp?["ok"] as? Bool) == true && (obsDict?["windowTitle"] as? String) == "Demo",
-                       "CUA-5：socket observe JSON 往返正确")
+                expect((obsResp?["ok"] as? Bool) == true &&
+                       (obsDict?["windowTitle"] as? String) == "Demo" &&
+                       (obsResp?["screenshotBase64"] as? String) == "AQID",
+                       "CUA-5：socket observe JSON 往返与 screenshotBase64 透传正确")
+
+                let obsNoImg = CUASocketClient.send(payload: ["cmd": "observe", "include_screenshot": false], socketPath: sockPath, timeoutSeconds: 3)
+                expect((obsNoImg?["ok"] as? Bool) == true && obsNoImg?["screenshotBase64"] == nil,
+                       "CUA-5：socket observe(include_screenshot=false) 跳过截图")
+
+                let listResp = CUASocketClient.send(payload: ["cmd": "list_windows"], socketPath: sockPath, timeoutSeconds: 3)
+                let listedWindows = listResp?["windows"] as? [[String: Any]]
+                expect((listResp?["ok"] as? Bool) == true &&
+                       (listedWindows?.first?["window_id"] as? Int) == 42 &&
+                       (listedWindows?.first?["bundle_id"] as? String) == "com.apple.TextEdit",
+                       "CUA-5：socket list_windows JSON 往返包含 window_id/pid/bundle_id")
+
+                let bgObsResp = CUASocketClient.send(
+                    payload: ["cmd": "observe", "app": "TextEdit", "window_id": 42, "include_screenshot": false],
+                    socketPath: sockPath, timeoutSeconds: 3
+                )
+                let bgTarget = bgObsResp?["backgroundTarget"] as? [String: Any]
+                expect((bgObsResp?["ok"] as? Bool) == true &&
+                       (bgTarget?["app"] as? String) == "TextEdit" &&
+                       (bgTarget?["windowId"] as? Int) == 42 &&
+                       bgObsResp?["screenshotBase64"] == nil,
+                       "CUA-5：socket observe 透传 app/window_id 到后台观察处理器")
 
                 let cancelResp = CUASocketClient.send(payload: ["cmd": "cancel"], socketPath: sockPath, timeoutSeconds: 3)
                 expect((cancelResp?["ok"] as? Bool) == true && cancelTriggered,
                        "CUA-5：socket cancel JSON 往返并触发回调")
 
                 var vm = VoiceLoopMachine()
-                vm.beginListening(defaultTarget: .window)
+                vm.beginListening(defaultTarget: .desktopAgent)
                 _ = vm.handleASRResult(rawText: "帮我打开 Safari", engine: .httpASR, latencyMs: 120, confirmBeforeSend: true)
                 vm.selectTarget(.desktopAgent)
                 let eff = vm.okShortPress()
                 expect(eff == .sendToAgent(target: .desktopAgent, text: "帮我打开 Safari") && vm.phase == .idle,
                        "CUA-5：VoiceTarget.desktopAgent 选中并发送后收起草稿并路由到桌面助手")
-            }
-
-            // CUA-6: OpenAI tool_calls 解析 + 宽松类型兼容 + 带 <think> 与多 {} 文本降级抽取
-            do {
-                let toolCallJSON = """
-                {
-                  "model": "gpt-4o-mini",
-                  "choices": [{
-                    "finish_reason": "tool_calls",
-                    "message": {
-                      "role": "assistant",
-                      "content": "",
-                      "tool_calls": [{
-                        "id": "call_1",
-                        "type": "function",
-                        "function": {
-                          "name": "click_point",
-                          "arguments": "{\\"x\\": \\"120\\", \\"y\\": \\"240\\", \\"clicks\\": \\"2\\"}"
-                        }
-                      }]
-                    }
-                  }]
-                }
-                """.data(using: .utf8)!
-                let d1 = try? CUAPlanner.parseChatCompletion(data: toolCallJSON, fallbackModel: "mock")
-                expect(d1?.action == .clickPoint(x: 120, y: 240, clicks: 2),
-                       "CUA-6：OpenAI tool_calls 解析与字符串数字宽松类型兼容")
-
-                let typeTextJSON = """
-                {
-                  "choices": [{
-                    "message": {
-                      "content": "",
-                      "tool_calls": [{
-                        "type": "function",
-                        "function": {
-                          "name": "type_text",
-                          "arguments": {"text": "hello", "submit": "true"}
-                        }
-                      }]
-                    }
-                  }]
-                }
-                """.data(using: .utf8)!
-                let d2 = try? CUAPlanner.parseChatCompletion(data: typeTextJSON, fallbackModel: "mock")
-                expect(d2?.action == .typeText(text: "hello", submit: true),
-                       "CUA-6：tool_calls 字典参数与字符串布尔宽松类型兼容")
-
-                let messyContent = """
-                <think>先分析 {无效片段}，再决定打开 Safari</think>
-                ```json
-                {"thought":"打开浏览器","action":"open_app","name":"Safari"}
-                ```
-                补充说明：{"extra": 123}
-                """
-                let fallbackJSON = (try? JSONSerialization.data(withJSONObject: [
-                    "choices": [["message": ["content": messyContent]]]
-                ])) ?? Data()
-                let d3 = try? CUAPlanner.parseChatCompletion(data: fallbackJSON, fallbackModel: "mock")
-                expect(d3?.action == .openApp(name: "Safari"),
-                       "CUA-6：剥离 <think> 与代码块后状态机精确抽取首个 JSON 并兼容顶层字段")
-            }
-
-            // CUA-7: 单步 Self-Repair 重试 + cua.jsonl 脱敏 message 落盘
-            do {
-                final class RepairMockPlanner: CUAPlanning, @unchecked Sendable {
-                    var calls = 0
-                    var sawRepairHint = false
-                    func planNextStep(
-                        prompt: String,
-                        step: Int,
-                        maxSteps: Int,
-                        history: [String],
-                        observation: DesktopObservation,
-                        config: DesktopAgentConfig,
-                        completion: @escaping @Sendable (Result<CUAPlanDecision, Error>) -> Void
-                    ) -> () -> Void {
-                        calls += 1
-                        if calls == 1 {
-                            completion(.failure(CUAPlanner.PlannerError.invalidResponse("模型输出非合法 JSON")))
-                        } else {
-                            sawRepairHint = history.contains { $0.contains("[Self-Repair]") }
-                            completion(.success(CUAPlanDecision(thought: "repaired", action: .finish(summary: "修复后完成 Bearer secret123"), usedModel: "mock")))
-                        }
-                        return {}
-                    }
-                }
-                let act = MockActuator()
-                let planner = RepairMockPlanner()
-                let repairLog = tempLog + ".repair"
-                defer { try? FileManager.default.removeItem(atPath: repairLog) }
-                let loop = DesktopAgentLoop(observer: MockObserver(makeObs()), planner: planner, actuator: act, logPath: repairLog, settleSeconds: 0.01)
-                let sem = DispatchSemaphore(value: 0)
-                let resBox = OSAllocatedUnfairLock<CUAExecutionResult?>(initialState: nil)
-                loop.run(prompt: "测试自修复") { r in resBox.withLock { $0 = r }; sem.signal() }
-                _ = sem.wait(timeout: .now() + 5)
-                let res = resBox.withLock { $0 }
-                let logContent = (try? String(contentsOfFile: repairLog, encoding: .utf8)) ?? ""
-                expect(res?.ok == true && planner.calls == 2 && planner.sawRepairHint,
-                       "CUA-7：invalidResponse 触发单步 Self-Repair 重试并成功")
-                expect(logContent.contains("\"message\"") && logContent.contains("<REDACTED>") && !logContent.contains("secret123"),
-                       "CUA-7：cua.jsonl 落盘脱敏后的 message")
             }
 
             // CUA-8: cua.sock act 必过三档安全护栏 + AX 容器穿透深度判定
@@ -2376,13 +2171,13 @@ enum SelfTest {
                 let sendObs = makeObs(elements: [
                     DesktopElement(id: "e1", role: "AXButton", title: "发送", description: "", value: "", centerX: 100, centerY: 100, enabled: true, isSecure: false)
                 ])
-                let loop = DesktopAgentLoop(observer: MockObserver(sendObs), planner: MockPlanner([]), actuator: act, logPath: tempLog, settleSeconds: 0.01)
+                let executor = CUAExecutor(observer: MockObserver(sendObs), actuator: act, logPath: tempLog)
 
                 let sockPath = "/tmp/mr-cua-act-\(ProcessInfo.processInfo.processIdentifier)-\(Int.random(in: 1000...9999)).sock"
                 let server = CUASocketServer(path: sockPath)
                 let approveBox = OSAllocatedUnfairLock<Bool>(initialState: false)
                 server.onAct = { actionName, args, completion in
-                    loop.executeSingleAction(
+                    executor.executeSingleAction(
                         actionName: actionName,
                         args: args,
                         onConfirm: { _, respond in
@@ -2423,9 +2218,9 @@ enum SelfTest {
                        DesktopObserver.nextEffectiveDepth(current: 5, role: "AXWebArea") == 5 &&
                        DesktopObserver.nextEffectiveDepth(current: 5, role: "AXButton") == 6 &&
                        DesktopObserver.maxDepth == 20 &&
-                       DesktopObserver.maxElements == 120 &&
-                       DesktopObserver.maxPromptContextChars == 6000,
-                       "CUA-8：AX 容器穿透不消耗有效深度且预算升级为 20/120/6000")
+                       DesktopObserver.maxElements == 140 &&
+                       DesktopObserver.maxPromptContextChars == 11000,
+                       "CUA-8：AX 容器穿透不消耗有效深度且预算升级为 20/140/11000")
             }
 
             // CUA-9: CUAHUDController 报告态 OK 复制 / Back 关闭 + 网页 PageText 摘录 + 连续 scroll 纠偏提示
@@ -2511,43 +2306,448 @@ enum SelfTest {
                        !ctx.contains("PageText: · "),
                        "CUA-9：PageText 保留网页正文且不被导航链接挤占，同时严守密码隔离")
 
-                // 3) DesktopAgentLoop 连续 scroll 纠偏提示
-                final class ScrollHistoryPlanner: CUAPlanning, @unchecked Sendable {
-                    var capturedHistories: [[String]] = []
-                    func planNextStep(
-                        prompt: String,
-                        step: Int,
-                        maxSteps: Int,
-                        history: [String],
-                        observation: DesktopObservation,
-                        config: DesktopAgentConfig,
-                        completion: @escaping @Sendable (Result<CUAPlanDecision, Error>) -> Void
-                    ) -> () -> Void {
-                        capturedHistories.append(history)
-                        if step <= 2 {
-                            completion(.success(CUAPlanDecision(thought: "scroll", action: .scroll(dx: 0, dy: -5), usedModel: "mock")))
-                        } else {
-                            completion(.success(CUAPlanDecision(thought: "done", action: .finish(summary: "203.0.113.42"), usedModel: "mock")))
-                        }
-                        return {}
+            }
+
+            // CUA-10: DesktopAgentConfig 默认 maxTurns=30 / timeoutSeconds=600s、钳制范围与旧配置向下兼容
+            do {
+                let defaultCfg = DesktopAgentConfig.from(settings: nil)
+                expect(defaultCfg.maxTurns == 30 && defaultCfg.timeoutSeconds == 600.0 && defaultCfg.model == "claude",
+                       "CUA-10：DesktopAgentConfig 默认 maxTurns=30、timeoutSeconds=600.0、model=claude")
+
+                let jsonLegacy = Data(#"{"holdMs":350,"doubleMs":250,"desktopAgent":{"maxSteps":40,"timeoutSeconds":600,"endpoint":"https://example.com","apiKeyPath":"~/.foo"}}"#.utf8)
+                let sLegacy = try? JSONDecoder().decode(MappingConfig.Settings.self, from: jsonLegacy)
+                let cfgLegacy = DesktopAgentConfig.from(settings: sLegacy)
+                expect(sLegacy != nil && cfgLegacy.maxTurns == 40 && cfgLegacy.timeoutSeconds == 600.0,
+                       "CUA-10：向下兼容旧版 desktopAgent 配置字段并继承 maxSteps")
+
+                let jsonHigh = Data(#"{"holdMs":350,"doubleMs":250,"desktopAgent":{"maxTurns":999,"timeoutSeconds":9999,"externalAgentCommand":"/usr/local/bin/claude","externalAgentModel":"sonnet"}}"#.utf8)
+                let sHigh = try? JSONDecoder().decode(MappingConfig.Settings.self, from: jsonHigh)
+                let cfgHigh = DesktopAgentConfig.from(settings: sHigh)
+                expect(sHigh != nil && cfgHigh.maxTurns == 100 && cfgHigh.timeoutSeconds == 3600.0 && cfgHigh.model == "sonnet",
+                       "CUA-10：maxTurns 钳制上限 100、timeoutSeconds 钳制上限 3600s 且解析 externalAgentModel")
+
+                let jsonLow = Data(#"{"holdMs":350,"doubleMs":250,"desktopAgent":{"maxTurns":1,"timeoutSeconds":1}}"#.utf8)
+                let sLow = try? JSONDecoder().decode(MappingConfig.Settings.self, from: jsonLow)
+                let cfgLow = DesktopAgentConfig.from(settings: sLow)
+                expect(sLow != nil && cfgLow.maxTurns == 1 && cfgLow.timeoutSeconds == 5.0,
+                       "CUA-10：timeoutSeconds 正值下限钳制为 5.0s")
+            }
+
+            // CUA-11: KeyInputs 保底置顶不截断
+            do {
+                // a) 110 个长描述 AXButton 排在前面，1 个 AXTextArea 排在末尾 (e111)
+                var tgElements: [DesktopElement] = []
+                let longDesc = String(repeating: "会话消息预览内容比较长需要被截断", count: 6)
+                for i in 1...110 {
+                    tgElements.append(DesktopElement(
+                        id: "e\(i)",
+                        role: "AXButton",
+                        title: "会话联系人 \(i)",
+                        description: longDesc,
+                        value: "",
+                        centerX: 180,
+                        centerY: Double(100 + i * 20),
+                        enabled: true,
+                        isSecure: false
+                    ))
+                }
+                tgElements.append(DesktopElement(
+                    id: "e111",
+                    role: "AXTextArea",
+                    title: "消息输入框",
+                    description: "Write a message...",
+                    value: "",
+                    centerX: 720,
+                    centerY: 760,
+                    enabled: true,
+                    isSecure: false
+                ))
+                let tgCtx = DesktopObserver.buildPromptContext(
+                    frontmostApp: VisibleAppInfo(name: "Telegram", bundleId: "ru.keepcoder.Telegram", pid: 888),
+                    windowTitle: "Telegram",
+                    windowFrame: CGRect(x: 0, y: 0, width: 1200, height: 820),
+                    visibleApps: [],
+                    elements: tgElements,
+                    axAuthorized: true
+                )
+                let keyInputsRange = tgCtx.range(of: "KeyInputs (1):")
+                let elementsRange = tgCtx.range(of: "Elements (110):")
+                let hasCorrectOrder = keyInputsRange != nil && elementsRange != nil && keyInputsRange!.lowerBound < elementsRange!.lowerBound
+                expect(hasCorrectOrder &&
+                       tgCtx.contains("[e111] AXTextArea") &&
+                       tgCtx.contains("消息输入框") &&
+                       tgCtx.contains("...(truncated)"),
+                       "CUA-11：110+ 长描述按钮触发 Elements 截断时，KeyInputs 仍置顶完整保留末尾 AXTextArea 及其 e111 编号")
+            }
+
+            // CUA-12: Vision-First（isSecure 纯黑打码、Retina/多屏负坐标映射、保护名单拦截）
+            do {
+                // 1. 多屏负坐标 + Retina 2x 映射精度校验
+                let multiScreenSpace = ScreenshotCoordinateSpace(
+                    originX: -1920,
+                    originY: -200,
+                    logicalWidth: 1920,
+                    logicalHeight: 1080,
+                    imageWidth: 1280,
+                    imageHeight: 720
+                )
+                let topLeft = multiScreenSpace.toScreenPoint(imageX: 0, imageY: 0)
+                let centerPt = multiScreenSpace.toScreenPoint(imageX: 640, imageY: 360)
+                let bottomRight = multiScreenSpace.toScreenPoint(imageX: 1280, imageY: 720)
+                expect(abs(topLeft.x - (-1920)) < 0.01 &&
+                       abs(topLeft.y - (-200)) < 0.01 &&
+                       abs(centerPt.x - (-960)) < 0.01 &&
+                       abs(centerPt.y - 340) < 0.01 &&
+                       abs(bottomRight.x - 0) < 0.01 &&
+                       abs(bottomRight.y - 880) < 0.01,
+                       "CUA-12：ScreenshotCoordinateSpace 在 Retina 2x 与多屏负坐标偏移下映射精确")
+
+                // 2. 合成白底 CGImage + isSecure 密码框纯黑打码 + 最长边 <= 1280 缩放
+                let rawW = 2000
+                let rawH = 1200
+                let rgb = CGColorSpaceCreateDeviceRGB()
+                var whiteCtx: CGContext? = CGContext(
+                    data: nil,
+                    width: rawW,
+                    height: rawH,
+                    bitsPerComponent: 8,
+                    bytesPerRow: rawW * 4,
+                    space: rgb,
+                    bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+                )
+                whiteCtx?.setFillColor(CGColor(red: 1, green: 1, blue: 1, alpha: 1))
+                whiteCtx?.fill(CGRect(x: 0, y: 0, width: rawW, height: rawH))
+                let syntheticImg = whiteCtx?.makeImage()
+                whiteCtx = nil
+
+                let logicalBounds = CGRect(x: -1000, y: 0, width: 1000, height: 600)
+                let secureEl = DesktopElement(
+                    id: "e1",
+                    role: "AXSecureTextField",
+                    title: "密码",
+                    description: "",
+                    value: "<REDACTED>",
+                    centerX: -500,
+                    centerY: 300,
+                    enabled: true,
+                    isSecure: true,
+                    frame: CGRect(x: -600, y: 260, width: 200, height: 80)
+                )
+                let normalBtn = DesktopElement(
+                    id: "e2",
+                    role: "AXButton",
+                    title: "登录",
+                    description: "",
+                    value: "",
+                    centerX: -500,
+                    centerY: 450,
+                    enabled: true,
+                    isSecure: false,
+                    frame: CGRect(x: -550, y: 430, width: 100, height: 40)
+                )
+                let normalApp = VisibleAppInfo(name: "Safari", bundleId: "com.apple.Safari", pid: 999)
+                let processed = syntheticImg.flatMap {
+                    ScreenCaptureHelper.processCapturedImage(
+                        image: $0,
+                        logicalBounds: logicalBounds,
+                        frontmostApp: normalApp,
+                        windowTitle: "登录页面",
+                        elements: [secureEl, normalBtn]
+                    )
+                }
+
+                var blackPixelOK = false
+                if let jpeg = processed?.jpegData,
+                   let dp = CGDataProvider(data: jpeg as CFData),
+                   let decoded = CGImage(jpegDataProviderSource: dp, decode: nil, shouldInterpolate: false, intent: .defaultIntent),
+                   let dataPtr = decoded.dataProvider?.data,
+                   let bytes = CFDataGetBytePtr(dataPtr) {
+                    let bpp = decoded.bitsPerPixel / 8
+                    let bpr = decoded.bytesPerRow
+                    let cx = decoded.width / 2
+                    let cy = decoded.height / 2
+                    let offset = cy * bpr + cx * bpp
+                    let r = bytes[offset]
+                    let g = bytes[offset + 1]
+                    let b = bytes[offset + 2]
+                    blackPixelOK = (r == 0 && g == 0 && b == 0)
+                }
+
+                expect(processed != nil &&
+                       processed?.coordinateSpace.imageWidth == 1280 &&
+                       processed?.coordinateSpace.imageHeight == 768 &&
+                       processed?.somElements.map(\.id) == ["e2"] &&
+                       blackPixelOK,
+                       "CUA-12：合成图像等比缩放至 1280x768、isSecure 区域打码后中心像素严格为 RGB(0,0,0) 且不进 SoM")
+
+                // 3. 保护名单应用与系统隐私设置页前置拦截返回 nil
+                let protected1 = VisibleAppInfo(name: "1Password", bundleId: "com.1password.1password", pid: 1001)
+                let protected2 = VisibleAppInfo(name: "系统设置", bundleId: "com.apple.systempreferences", pid: 1002)
+                let blockedBy1P = syntheticImg.flatMap {
+                    ScreenCaptureHelper.processCapturedImage(
+                        image: $0,
+                        logicalBounds: logicalBounds,
+                        frontmostApp: protected1,
+                        windowTitle: "Vault",
+                        elements: [normalBtn]
+                    )
+                }
+                let blockedBySettings = syntheticImg.flatMap {
+                    ScreenCaptureHelper.processCapturedImage(
+                        image: $0,
+                        logicalBounds: logicalBounds,
+                        frontmostApp: protected2,
+                        windowTitle: "隐私与安全性",
+                        elements: [normalBtn]
+                    )
+                }
+                let blockedNoPerm = ScreenCaptureHelper.captureFrontmostWindowIfAuthorized(
+                    frontmostApp: normalApp,
+                    windowTitle: "Demo",
+                    windowFrame: logicalBounds,
+                    elements: [normalBtn],
+                    preflightCheck: { false }
+                )
+                expect(blockedBy1P == nil && blockedBySettings == nil && blockedNoPerm == nil,
+                       "CUA-12：保护名单应用、隐私设置页与未授权状态均静默拦截返回 nil")
+
+                // 4. 后台独立窗口图带 targetPid/windowId 坐标锚点，且 SoM 仍按相同逻辑生成
+                let bgProcessed = syntheticImg.flatMap {
+                    ScreenCaptureHelper.processCapturedImage(
+                        image: $0,
+                        logicalBounds: logicalBounds,
+                        frontmostApp: normalApp,
+                        windowTitle: "后台窗口",
+                        elements: [normalBtn],
+                        targetPid: 4242,
+                        windowId: 77
+                    )
+                }
+                expect(bgProcessed?.coordinateSpace.targetPid == 4242 &&
+                       bgProcessed?.coordinateSpace.windowId == 77 &&
+                       bgProcessed?.somElements.map(\.id) == ["e2"],
+                       "CUA-12：后台窗口截图坐标空间锚定 targetPid=4242/windowId=77，SoM 脱敏不变")
+            }
+
+            // CUA-13: 输入聚焦防呆、CUAExecutor 原子动作解析、[focused] 透出、open_app 别名与 target 脱敏日志
+            do {
+                // 1) clickElement 输入控件聚焦策略
+                expect(DesktopActuator.shouldForcePhysicalClickForFocus(role: "AXTextArea") &&
+                       DesktopActuator.shouldForcePhysicalClickForFocus(role: "AXTextField") &&
+                       DesktopActuator.shouldForcePhysicalClickForFocus(role: "AXSearchField") &&
+                       DesktopActuator.shouldForcePhysicalClickForFocus(role: "AXComboBox") &&
+                       DesktopActuator.shouldForcePhysicalClickForFocus(role: "AXWebArea") &&
+                       !DesktopActuator.shouldForcePhysicalClickForFocus(role: "AXButton"),
+                       "CUA-13：输入类控件强制走聚焦+真实点击，普通按钮保持 AXPress 优先")
+
+                // 2) type_text / click(左/右键) / scroll(direction) / wait 原子参数解析 + isSecure 拦截
+                let byId = try? CUAExecutor.parseAction(name: "type_text", args: ["text": "hello", "element_id": "e5", "submit": true])
+                let byPoint = try? CUAExecutor.parseAction(name: "type_text", args: ["text": "world", "x": 640, "y": 920, "submit": "false"])
+                let rightClick = try? CUAExecutor.parseAction(name: "click", args: ["x": 300, "y": 400, "button": "right", "clicks": 1])
+                let scrollDown = try? CUAExecutor.parseAction(name: "scroll", args: ["direction": "down", "amount": 5])
+                let waitClamped = try? CUAExecutor.parseAction(name: "wait", args: ["ms": 9999])
+                expect(byId == .typeText(text: "hello", submit: true, elementId: "e5", x: nil, y: nil) &&
+                       byPoint == .typeText(text: "world", submit: false, elementId: nil, x: 640, y: 920) &&
+                       rightClick == .clickPoint(x: 300, y: 400, clicks: 1, button: "right") &&
+                       scrollDown == .scroll(dx: 0, dy: -5) &&
+                       waitClamped == .wait(ms: 3000),
+                       "CUA-13：CUAExecutor.parseAction 正确解析 type_text、click(right)、scroll(direction) 与 wait 钳制")
+
+                let secObs = makeObs(elements: [
+                    DesktopElement(id: "e1", role: "AXSecureTextField", title: "密码", description: "", value: "", centerX: 100, centerY: 100, enabled: true, isSecure: true),
+                    DesktopElement(id: "e2", role: "AXTextArea", title: "消息", description: "", value: "", centerX: 200, centerY: 200, enabled: true, isSecure: false, focused: true)
+                ])
+                expect(CUASafetyGuard.evaluate(action: .typeText(text: "123", submit: false, elementId: "e1"), observation: secObs).tier == .red &&
+                       CUASafetyGuard.evaluate(action: .typeText(text: "hi", submit: true, elementId: "e2"), observation: secObs).tier == .green,
+                       "CUA-13：type_text(element_id) 对 isSecure 控件红灯拦截、普通输入框绿灯放行")
+
+                // 3) [focused] 状态透出
+                let focusedCtx = DesktopObserver.buildPromptContext(
+                    frontmostApp: secObs.frontmostApp,
+                    windowTitle: "Chat",
+                    windowFrame: secObs.windowFrame,
+                    visibleApps: secObs.visibleApps,
+                    elements: secObs.elements,
+                    axAuthorized: true
+                )
+                expect(focusedCtx.contains("[e2] AXTextArea") && focusedCtx.contains("[focused]"),
+                       "CUA-13：DesktopObserver 在 KeyInputs/Elements 中透出 [focused] 状态")
+
+                // 4) open_app 别名映射与已运行应用模糊匹配
+                let tgCandidates = DesktopActuator.resolveAppCandidates(for: "TG")
+                let wxCandidates = DesktopActuator.resolveAppCandidates(for: "微信")
+                expect(tgCandidates.contains("Telegram") &&
+                       wxCandidates.contains("WeChat") &&
+                       DesktopActuator.matchesRunningApp(candidateLower: "telegram", localizedName: "Telegram", bundleId: "ru.keepcoder.Telegram") &&
+                       DesktopActuator.matchesRunningApp(candidateLower: "ru.keepcoder.telegram", localizedName: "Telegram", bundleId: "ru.keepcoder.Telegram"),
+                       "CUA-13：open_app 支持 TG/微信等别名映射及已运行应用名称/bundleId 匹配")
+
+                // 4b) 后台目标参数解析与 mode 路由
+                let boundTarget = CUAExecutor.parseTarget(args: ["app": "TextEdit", "window_id": 77, "mode": "background"])
+                let noModeTarget = CUAExecutor.parseTarget(args: ["window_id": 88])
+                let fgTarget = CUAExecutor.parseTarget(args: ["app": "TextEdit", "mode": "foreground"])
+                let bgSpaceSource = makeObs()
+                let bgSpace = ScreenshotCoordinateSpace(
+                    originX: 0, originY: 0, logicalWidth: 1200, logicalHeight: 800,
+                    imageWidth: 1200, imageHeight: 800, targetPid: 4242, windowId: 77
+                )
+                let bgObsBound = DesktopObservation(
+                    timestamp: Date(), frontmostApp: bgSpaceSource.frontmostApp, windowTitle: bgSpaceSource.windowTitle,
+                    windowFrame: bgSpaceSource.windowFrame, visibleApps: bgSpaceSource.visibleApps, elements: bgSpaceSource.elements,
+                    axAuthorized: true, promptContext: "", coordinateSpace: bgSpace,
+                    targetApp: VisibleAppInfo(name: "TextEdit", bundleId: "com.apple.TextEdit", pid: 4242),
+                    targetWindow: DesktopWindowInfo(windowId: 77, pid: 4242, app: "TextEdit",
+                                                    bundleId: "com.apple.TextEdit", title: "后台", frame: CGRect(x: 0, y: 0, width: 1200, height: 800),
+                                                    isFrontmost: false, onScreen: true)
+                )
+                let resolvedBg = DesktopActuator.resolveTarget(boundTarget, observation: bgObsBound)
+                let noWindowTarget = CUAExecutor.parseTarget(args: ["app": "TextEdit"])
+                let missingObs = makeObs()
+                let resolvedNoWindow = DesktopActuator.resolveTarget(noWindowTarget, observation: missingObs)
+                expect(boundTarget.app == "TextEdit" && boundTarget.windowId == 77 && boundTarget.mode == .background &&
+                       fgTarget.mode == .foreground &&
+                       resolvedBg.pid == 4242 && resolvedBg.mode == .background &&
+                       DesktopActuator.resolveTarget(noModeTarget, observation: missingObs).windowId == 88 &&
+                       DesktopActuator.resolveTarget(fgTarget, observation: bgObsBound).mode == .foreground &&
+                       resolvedNoWindow.mode == .foreground,
+                       "CUA-13：app/window_id/mode 解析正确，绑定目标默认 background 且 foreground 显式降级不被后台观察覆盖")
+
+                // 5) CUAExecutor 步级审计日志脱敏（严禁写入 type_text 明文）
+                let secretPlaintext = "SUPER_SECRET_CHAT_MESSAGE_98765"
+                let stepAct = MockActuator()
+                let targetLog = tempLog + ".target"
+                defer { try? FileManager.default.removeItem(atPath: targetLog) }
+                let stepExec = CUAExecutor(observer: MockObserver(secObs), actuator: stepAct, logPath: targetLog)
+                let targetSem = DispatchSemaphore(value: 0)
+                let respBox = OSAllocatedUnfairLock<[String: Any]?>(initialState: nil)
+                stepExec.executeSingleAction(
+                    actionName: "type_text",
+                    args: ["text": secretPlaintext, "submit": true, "element_id": "e2"]
+                ) { r in
+                    respBox.withLock { $0 = r }
+                    targetSem.signal()
+                }
+                _ = targetSem.wait(timeout: .now() + 5)
+                let targetLogContent = (try? String(contentsOfFile: targetLog, encoding: .utf8)) ?? ""
+                expect((respBox.withLock { $0 }?["ok"] as? Bool) == true &&
+                       targetLogContent.contains("\"target\":\"text(target=e2,len=\(secretPlaintext.count),submit=true)\"") &&
+                       !targetLogContent.contains(secretPlaintext),
+                       "CUA-13：CUAExecutor 步级审计落盘 cua.jsonl 保留脱敏 target 且严禁写入 type_text 明文")
+            }
+
+            // CUA-14: ExternalAgentRunner（stream-json 解析、0600 临时 MCP 配置、mock 子进程执行与 cancel SIGTERM）
+            do {
+                let initEv = ExternalAgentRunner.parseStreamJSONLine(#"{"type":"system","subtype":"init","model":"claude-sonnet-5-5"}"#)
+                let toolEv = ExternalAgentRunner.parseStreamJSONLine(#"{"type":"assistant","message":{"content":[{"type":"tool_use","name":"mcp__desktop__desktop_observe","input":{"include_screenshot":true}}]}}"#)
+                let txtEv = ExternalAgentRunner.parseStreamJSONLine(#"{"type":"assistant","message":{"content":[{"type":"text","text":"当前前台是 Finder"}]}}"#)
+                let resEv = ExternalAgentRunner.parseStreamJSONLine(#"{"type":"result","is_error":false,"num_turns":2,"result":"当前前台是 Finder"}"#)
+                expect(initEv == .initSession(model: "claude-sonnet-5-5") &&
+                       toolEv == .toolUse(name: "mcp__desktop__desktop_observe", detail: "正在查看屏幕…") &&
+                       txtEv == .assistantText("当前前台是 Finder") &&
+                       resEv == .result(ok: true, text: "当前前台是 Finder", numTurns: 2),
+                       "CUA-14：ExternalAgentRunner 精确解析 stream-json 各类事件")
+
+                let mcpCfgPath = ExternalAgentRunner.writeTempMCPConfig(
+                    pythonPath: "/usr/bin/python3",
+                    scriptPath: "/tmp/cua_mcp_server.py",
+                    socketPath: "/tmp/cua.sock"
+                )
+                var mcpPermOK = false
+                if let mcpCfgPath {
+                    defer { try? FileManager.default.removeItem(atPath: mcpCfgPath) }
+                    var st = stat()
+                    if stat(mcpCfgPath, &st) == 0 {
+                        mcpPermOK = (st.st_mode & 0o777) == 0o600
                     }
                 }
-                let scrollObs = makeObs(elements: mixedElements)
-                let scrollPlanner = ScrollHistoryPlanner()
-                let scrollAct = MockActuator()
-                let scrollLoop = DesktopAgentLoop(observer: MockObserver(scrollObs), planner: scrollPlanner, actuator: scrollAct, logPath: tempLog, settleSeconds: 0.01)
-                let scrollSem = DispatchSemaphore(value: 0)
-                let scrollResBox = OSAllocatedUnfairLock<CUAExecutionResult?>(initialState: nil)
-                scrollLoop.run(prompt: "查 IP") { res in
-                    scrollResBox.withLock { $0 = res }
-                    scrollSem.signal()
+                expect(mcpPermOK, "CUA-14：临时 MCP 配置文件权限严格为 0600")
+
+                // 用临时 mock 脚本验证 ExternalAgentRunner 进程拉起、进度事件与 result 提取
+                let mockScript = NSTemporaryDirectory() + "mr-mock-agent-\(UUID().uuidString).sh"
+                let runnerLog = tempLog + ".runner"
+                defer {
+                    try? FileManager.default.removeItem(atPath: mockScript)
+                    try? FileManager.default.removeItem(atPath: runnerLog)
                 }
-                _ = scrollSem.wait(timeout: .now() + 3)
-                let scrollRes = scrollResBox.withLock { $0 }
-                let thirdHistory = scrollPlanner.capturedHistories.count >= 3 ? scrollPlanner.capturedHistories[2] : []
-                expect(scrollRes?.ok == true &&
-                       thirdHistory.contains(DesktopAgentLoop.repeatedScrollHint),
-                       "CUA-9：连续 2 次 scroll 自动注入纠偏提示并收敛 finish")
+                let scriptBody = """
+                #!/bin/sh
+                echo '{"type":"system","subtype":"init","model":"mock-claude"}'
+                echo '{"type":"assistant","message":{"content":[{"type":"tool_use","name":"mcp__desktop__desktop_observe","input":{}}]}}'
+                echo '{"type":"result","is_error":false,"num_turns":1,"result":"桌面状态正常"}'
+                """
+                try? scriptBody.write(toFile: mockScript, atomically: true, encoding: .utf8)
+                chmod(mockScript, 0o755)
+
+                let runner = ExternalAgentRunner(socketPath: "/tmp/nonexistent.sock", logPath: runnerLog)
+                let runnerCfg = DesktopAgentConfig(
+                    enabled: true,
+                    externalAgentCommand: mockScript,
+                    externalAgentArgs: [],
+                    externalAgentModel: "",
+                    maxTurns: 10,
+                    timeoutSeconds: 10
+                )
+                let progBox = OSAllocatedUnfairLock<[CUAProgressEvent]>(initialState: [])
+                let runResBox = OSAllocatedUnfairLock<CUAExecutionResult?>(initialState: nil)
+                let runSem = DispatchSemaphore(value: 0)
+                runner.run(
+                    prompt: "检查桌面",
+                    config: runnerCfg,
+                    onProgress: { ev in progBox.withLock { $0.append(ev) } },
+                    completion: { res in runResBox.withLock { $0 = res }; runSem.signal() }
+                )
+                _ = runSem.wait(timeout: .now() + 5)
+                let runRes = runResBox.withLock { $0 }
+                let progEvents = progBox.withLock { $0 }
+                let hasStep = progEvents.contains {
+                    if case .step(1, 10, "正在查看屏幕…") = $0 { return true }
+                    return false
+                }
+                expect(runRes?.ok == true &&
+                       runRes?.status == "finished" &&
+                       runRes?.model == "mock-claude" &&
+                       runRes?.stepsCompleted == 1 &&
+                       runRes?.message == "桌面状态正常" &&
+                       hasStep,
+                       "CUA-14：ExternalAgentRunner 拉起子进程流式解析进度与最终结果成功")
+
+                // 验证 cancel() 向子进程发送 SIGTERM 立即终止
+                let slowScript = NSTemporaryDirectory() + "mr-slow-agent-\(UUID().uuidString).sh"
+                defer { try? FileManager.default.removeItem(atPath: slowScript) }
+                let slowBody = "#!/bin/sh\nsleep 10\n"
+                try? slowBody.write(toFile: slowScript, atomically: true, encoding: .utf8)
+                chmod(slowScript, 0o755)
+
+                let cancelRunner = ExternalAgentRunner(socketPath: "/tmp/nonexistent.sock", logPath: runnerLog)
+                let cancelCfg = DesktopAgentConfig(enabled: true, externalAgentCommand: slowScript, maxTurns: 5, timeoutSeconds: 30)
+                let cancelBox = OSAllocatedUnfairLock<CUAExecutionResult?>(initialState: nil)
+                let cancelSem = DispatchSemaphore(value: 0)
+                cancelRunner.run(prompt: "慢任务", config: cancelCfg) { res in
+                    cancelBox.withLock { $0 = res }
+                    cancelSem.signal()
+                }
+                DispatchQueue.global().asyncAfter(deadline: .now() + 0.15) {
+                    cancelRunner.cancel()
+                }
+                _ = cancelSem.wait(timeout: .now() + 5)
+                let cancelRes = cancelBox.withLock { $0 }
+                expect(cancelRes?.ok == false && cancelRes?.status == "cancelled",
+                       "CUA-14：ExternalAgentRunner.cancel() 发送 SIGTERM 立即取消子进程")
+            }
+
+            // PERM-1: PermissionManager 分层与老用户零弹窗静默启动策略
+            do {
+                expect(PermissionKind.accessibility.tier == .core &&
+                       PermissionKind.inputMonitoring.tier == .core &&
+                       PermissionKind.microphone.tier == .optional &&
+                       PermissionKind.screenRecording.tier == .optional,
+                       "PERM-1：四项权限分层正确（辅助功能/输入监听为核心，麦克风/屏幕录制为可选）")
+
+                expect(PermissionManager.shouldPresentOnboardingOnLaunch(coreAllGranted: true, onboardingFlag: false, recentlySkipped: false) == false &&
+                       PermissionManager.shouldPresentOnboardingOnLaunch(coreAllGranted: true, onboardingFlag: true, recentlySkipped: false) == true &&
+                       PermissionManager.shouldPresentOnboardingOnLaunch(coreAllGranted: false, onboardingFlag: false, recentlySkipped: false) == true &&
+                       PermissionManager.shouldPresentOnboardingOnLaunch(coreAllGranted: false, onboardingFlag: false, recentlySkipped: true) == false,
+                       "PERM-1：核心权限就绪时严格静默（0 窗口），缺失或 --onboarding 时弹出引导")
             }
         }
 

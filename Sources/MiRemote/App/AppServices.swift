@@ -1,5 +1,6 @@
 import Foundation
 import AppKit
+import CoreGraphics
 
 // M5：把原 main.swift 的接线逻辑抽成可复用的服务容器，
 // CLI 模式与 GUI 模式共用同一套接线，不复制两份。
@@ -256,7 +257,7 @@ func defaultConfig() -> MappingConfig {
     //   同级切换：音量± = 系统音量（跟键帽一致）；控制模式内 = 切 Agent/标签。
     //   系统导航：Home 单击=调度中心（左右切桌面）、长按=映射教程浮层；
     //             菜单单击=窗口选择器浮层、长按=系统功能菜单浮层。
-    //   大屏/App：TV 单击=呼出/退出 Big Picture 大屏模式、长按=App 轮盘浮层（停留式）。
+    //   大屏/App：TV 单击=呼出/退出大屏模式、长按=App 轮盘浮层（停留式）。
     //   零同按组合：单手拇指操作，「按住 A 再按 B」（OK+方向手势、OK 长按瞬时层）
     //   不进默认配置；引擎能力保留，供高级用户自配。层1 数据保留但默认无入口。
     var cfg = MappingConfig()
@@ -740,7 +741,8 @@ final class AppServices: @unchecked Sendable {
     /// 等待批准提醒：本地 socket 收 Claude Code hook 事件（GUI/CLI 服务模式都监听）。
     let eventListener = EventListener()
     let cuaObserver = DesktopObserver()
-    let cuaLoop = DesktopAgentLoop()
+    let cuaExecutor = CUAExecutor()
+    let externalAgentRunner = ExternalAgentRunner()
     let cuaSocketServer = CUASocketServer()
     @MainActor let cuaHUD = CUAHUDController()
     let standaloneSink = StandaloneSpeechSink()
@@ -897,8 +899,8 @@ final class AppServices: @unchecked Sendable {
         completion: @escaping @Sendable (CUAExecutionResult) -> Void
     ) {
         let cfg = currentDesktopAgentConfig()
-        log("CUA 启动任务（model=\(cfg.model), maxSteps=\(cfg.maxSteps)）")
-        cuaLoop.run(
+        log("CUA 启动外部 Agent 任务（model=\(cfg.model), maxTurns=\(cfg.maxTurns), timeout=\(Int(cfg.timeoutSeconds))s）")
+        externalAgentRunner.run(
             prompt: prompt,
             config: cfg,
             onProgress: { [weak self] event in
@@ -906,14 +908,9 @@ final class AppServices: @unchecked Sendable {
                     self?.cuaHUD.handleProgress(event)
                 }
             },
-            onConfirm: { [weak self] reason, respond in
-                DispatchQueue.main.async {
-                    self?.cuaHUD.requestConfirm(reason: reason, respond: respond)
-                }
-            },
             completion: { [weak self] result in
-                let summary = DesktopAgentLoop.sanitizeLogText(result.message, limit: 160)
-                log("CUA 完成：status=\(result.status), steps=\(result.stepsCompleted), ms=\(result.totalDurationMs), msg=\(summary)")
+                let summary = CUAExecutor.sanitizeLogText(result.message, limit: 160)
+                log("CUA 完成：status=\(result.status), toolCalls=\(result.stepsCompleted), ms=\(result.totalDurationMs), msg=\(summary)")
                 DispatchQueue.main.async {
                     self?.cuaHUD.showReport(result)
                 }
@@ -1138,7 +1135,7 @@ final class AppServices: @unchecked Sendable {
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
             self.cuaHUD.onCancelRequested = { [weak self] in
-                self?.cuaLoop.cancel()
+                self?.externalAgentRunner.cancel()
             }
             self.cuaHUD.onCaptureChanged = { [weak self] in
                 self?.updateOverlayCapture()
@@ -1146,26 +1143,94 @@ final class AppServices: @unchecked Sendable {
         }
         cuaSocketServer.log = { log("CUA \($0)") }
         cuaSocketServer.onStatus = { [weak self] in
-            let snap = self?.cuaLoop.statusSnapshot ?? (running: false, step: 0, maxSteps: DesktopAgentConfig.defaultMaxSteps, statusText: "")
+            let snap = self?.externalAgentRunner.statusSnapshot ?? (running: false, step: 0, maxSteps: DesktopAgentConfig.defaultMaxTurns, statusText: "")
+            let cfg = self?.currentDesktopAgentConfig() ?? DesktopAgentConfig()
+            let perms = PermissionManager.snapshot()
+            let front = NSWorkspace.shared.frontmostApplication
             return [
                 "ok": true,
                 "running": snap.running,
-                "axAuthorized": AXIsProcessTrusted(),
+                "axAuthorized": perms.status(for: .accessibility) == .granted,
+                "inputMonitoringAuthorized": perms.status(for: .inputMonitoring) == .granted,
+                "microphoneAuthorized": perms.status(for: .microphone) == .granted,
+                "screenCaptureAuthorized": perms.status(for: .screenRecording) == .granted,
+                "frontmostApp": [
+                    "name": front?.localizedName ?? "",
+                    "bundleId": front?.bundleIdentifier ?? "",
+                    "pid": front?.processIdentifier ?? 0
+                ],
+                "availableTools": [
+                    "desktop_list_windows",
+                    "desktop_observe",
+                    "desktop_click",
+                    "desktop_type",
+                    "desktop_hotkey",
+                    "desktop_scroll",
+                    "desktop_open_app",
+                    "desktop_wait",
+                    "desktop_status"
+                ],
+                "externalAgentCommand": ExternalAgentRunner.resolveExecutable(configured: cfg.externalAgentCommand) ?? "",
                 "step": snap.step,
-                "maxSteps": snap.maxSteps,
+                "maxTurns": snap.running ? snap.maxSteps : cfg.maxTurns,
+                "timeoutSeconds": cfg.timeoutSeconds,
                 "statusText": snap.statusText
             ]
         }
-        cuaSocketServer.onObserve = { [weak self] in
-            guard let self else { return ["ok": false, "error": "unavailable"] }
-            let (obs, _) = self.cuaObserver.observe()
+        cuaSocketServer.onRequestScreenRecording = {
+            let granted = CGRequestScreenCaptureAccess()
+            if !granted,
+               let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture") {
+                DispatchQueue.main.async {
+                    NSWorkspace.shared.open(url)
+                }
+            }
             return [
                 "ok": true,
-                "observation": obs.toJSONObject()
+                "screenCaptureAuthorized": granted,
+                "openedSettings": !granted,
+                "message": granted
+                    ? "屏幕录制权限已授权"
+                    : "已触发屏幕录制授权并打开系统设置（隐私与安全性 → 录屏与系统录音），请勾选 MiRemote"
+            ]
+        }
+        func observationResponse(_ obs: DesktopObservation, includeScreenshot: Bool) -> [String: Any] {
+            let scAuthorized = CGPreflightScreenCaptureAccess()
+            var resp: [String: Any] = [
+                "ok": true,
+                "observation": obs.toJSONObject(),
+                "promptContext": obs.visionPromptContext ?? obs.promptContext,
+                "screenCaptureAuthorized": scAuthorized
+            ]
+            if let jpeg = obs.screenshotJPEGData {
+                resp["screenshotBase64"] = jpeg.base64EncodedString()
+                resp["screenshotMimeType"] = "image/jpeg"
+            } else if includeScreenshot && !scAuthorized {
+                resp["degradedReason"] = "未授权屏幕录制权限，已自动降级为纯 AX 文本感知"
+            }
+            return resp
+        }
+        cuaSocketServer.onObserve = { [weak self] includeScreenshot in
+            guard let self else { return ["ok": false, "error": "unavailable"] }
+            let (obs, _) = self.cuaObserver.observe(includeScreenshot: includeScreenshot)
+            return observationResponse(obs, includeScreenshot: includeScreenshot)
+        }
+        cuaSocketServer.onObserveTarget = { [weak self] app, windowId, includeScreenshot in
+            guard let self else { return ["ok": false, "error": "unavailable"] }
+            let (obs, _) = self.cuaObserver.observe(app: app, windowId: windowId, includeScreenshot: includeScreenshot)
+            return observationResponse(obs, includeScreenshot: includeScreenshot)
+        }
+        cuaSocketServer.onListWindows = { [weak self] in
+            guard let self else { return ["ok": false, "error": "unavailable"] }
+            let windows = self.cuaObserver.listWindows()
+            return [
+                "ok": true,
+                "windows": windows.map { $0.toJSONObject() },
+                "count": windows.count
             ]
         }
         cuaSocketServer.onCancel = { [weak self] in
-            self?.cuaLoop.cancel()
+            self?.externalAgentRunner.cancel()
         }
         cuaSocketServer.onRun = { [weak self] prompt, completion in
             guard let self else {
@@ -1179,7 +1244,7 @@ final class AppServices: @unchecked Sendable {
                 completion(["ok": false, "error": "服务不可用"])
                 return
             }
-            self.cuaLoop.executeSingleAction(
+            self.cuaExecutor.executeSingleAction(
                 actionName: actionName,
                 args: args,
                 onConfirm: { [weak self] reason, respond in
@@ -1238,7 +1303,7 @@ final class AppServices: @unchecked Sendable {
         configWatcher?.stop()
         configWatcher = nil
         eventListener.stop()
-        cuaLoop.cancel()
+        externalAgentRunner.cancel()
         cuaSocketServer.stop()
         health.stop()
         // 先同步排空 ATVV 队列，再从生命周期线程收尾 VoiceBridgeApp；否则首帧回调

@@ -382,6 +382,18 @@ final class HealthMonitor: @unchecked Sendable {
                          message: "未安装。仅语音出字功能需要（按键映射不受影响），请到官网下载 BlackHole 2ch 安装",
                          guideURL: bh.guideURL))
 
+        let perms = PermissionManager.snapshot()
+        items.append(perms.status(for: .accessibility) == .granted
+            ? RepairItem(name: "辅助功能权限", status: .ok, message: "已授权（桌面原子交互可用）", guideURL: nil)
+            : RepairItem(name: "辅助功能权限", status: .needsUser, message: "未授权，请在权限引导中开启", guideURL: PermissionKind.accessibility.systemSettingsURL))
+        items.append(perms.status(for: .inputMonitoring) == .granted
+            ? RepairItem(name: "输入监听权限", status: .ok, message: "已授权", guideURL: nil)
+            : RepairItem(name: "输入监听权限", status: .needsUser, message: "未授权，请在权限引导中开启", guideURL: PermissionKind.inputMonitoring.systemSettingsURL))
+        let scGranted = perms.status(for: .screenRecording) == .granted
+        items.append(scGranted
+            ? RepairItem(name: "屏幕录制权限（可选）", status: .ok, message: "已授权（桌面视觉感知可用）", guideURL: nil)
+            : RepairItem(name: "屏幕录制权限（可选）", status: .info, message: "未授权（桌面助手将静默降级为纯 AX 文本模式；可运行 --cua-request-screen-recording 触发授权）", guideURL: PermissionKind.screenRecording.systemSettingsURL))
+
         // hidutil 残留/在位：运行中且 tap 存活 → 映射在用，做「在位校验」（缺失触发重装）；
         // 暂停中 → 映射有意卸载，既不是残留也不缺失，跳过；否则做「残留清理」。
         if let rt = runtime, rt.suspended {

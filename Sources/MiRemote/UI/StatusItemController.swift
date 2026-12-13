@@ -19,6 +19,7 @@ final class StatusItemController: NSObject, NSPopoverDelegate {
     private var cancellables: Set<AnyCancellable> = []
 
     var onOpenWindow: (() -> Void)?
+    var onOpenOnboarding: (() -> Void)?
     var onQuit: (() -> Void)?
 
     init(model: AppModel) {
@@ -146,6 +147,10 @@ final class StatusItemController: NSObject, NSPopoverDelegate {
                     self?.onOpenWindow?()
                     NotificationCenter.default.post(name: .miremoteShowHealthCheck, object: nil)
                 },
+                onOpenOnboarding: { [weak self] in
+                    self?.popover?.performClose(nil)
+                    self?.onOpenOnboarding?()
+                },
                 onQuit: { [weak self] in self?.onQuit?() })
                 .environmentObject(model))
         hosting.view.appearance = appearance
@@ -171,6 +176,9 @@ final class StatusItemController: NSObject, NSPopoverDelegate {
         let open = NSMenuItem(title: "打开设置窗口", action: #selector(openWindow), keyEquivalent: "")
         open.target = self
         menu.addItem(open)
+        let onboarding = NSMenuItem(title: "权限检查与引导…", action: #selector(openOnboarding), keyEquivalent: "")
+        onboarding.target = self
+        menu.addItem(onboarding)
         let health = NSMenuItem(title: "一键体检与修复…", action: #selector(showHealth), keyEquivalent: "")
         health.target = self
         menu.addItem(health)
@@ -182,6 +190,7 @@ final class StatusItemController: NSObject, NSPopoverDelegate {
     }
 
     @objc private func openWindow() { onOpenWindow?() }
+    @objc private func openOnboarding() { onOpenOnboarding?() }
     @objc private func quit() { onQuit?() }
     @objc private func showHealth() {
         onOpenWindow?()
@@ -195,6 +204,7 @@ struct StatusPanelView: View {
     @EnvironmentObject var model: AppModel
     var onOpenWindow: () -> Void
     var onHealthCheck: () -> Void
+    var onOpenOnboarding: () -> Void
     var onQuit: () -> Void
 
     var body: some View {
@@ -226,6 +236,7 @@ struct StatusPanelView: View {
             Divider()
             HStack(spacing: Spacing.intra) {
                 Button("设置", action: onOpenWindow)
+                Button("权限", action: onOpenOnboarding)
                 Button("体检", action: onHealthCheck)
                 Spacer()
                 Button(role: .destructive, action: onQuit) {
