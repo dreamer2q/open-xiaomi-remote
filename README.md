@@ -1,5 +1,7 @@
 # OpenXiaomiRemote
 
+> Forked from and built upon [godarrenw/mi_remote_control](https://github.com/godarrenw/mi_remote_control) (MIT License).
+
 > **macOS AI Remote & Background-Safe Computer Use MCP Channel** — turn a Xiaomi Bluetooth voice remote into a native macOS remote plus an **atomic, background-safe computer-use tool channel** for external AI agents (Claude Code, Codex, etc.). Zero third-party Swift dependencies, local-first, privacy-hardened. The app deliberately provides **no built-in planner/loop**: all planning and decision-making lives in the external agent; this repo only ships the low-level, permission-reusing channel.
 
 [中文文档 (README_ZH.md)](README_ZH.md) · [Acknowledgments](ACKNOWLEDGMENTS.md) · [License (MIT)](LICENSE)

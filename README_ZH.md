@@ -1,5 +1,7 @@
 # OpenXiaomiRemote
 
+> 本项目基于 [godarrenw/mi_remote_control](https://github.com/godarrenw/mi_remote_control) 衍生开发（MIT 协议）。
+
 > **macOS AI 遥控器与后台安全 Computer Use MCP 通道** —— 将小米蓝牙语音遥控器变成 macOS 原生遥控器，同时为外部 AI Agent（Claude Code、Codex 等）提供**原子化、后台安全的电脑操作工具通道**。零第三方 Swift 依赖、本地优先、隐私加固。本仓刻意**不内置规划器 / 循环**：规划与决策完全交给外部 Agent，仓库只提供可复用系统权限的底层通道。
 
 [English README](README.md) · [开源致谢 (ACKNOWLEDGMENTS.md)](ACKNOWLEDGMENTS.md) · [开源协议 (MIT)](LICENSE)
