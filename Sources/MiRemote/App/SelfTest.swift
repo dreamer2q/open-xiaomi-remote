@@ -1285,15 +1285,29 @@ enum SelfTest {
             let pcm = StandaloneSpeechSink.pcmData(from: [0x0102, -1])
             expect(pcm == Data([0x02, 0x01, 0xFF, 0xFF]), "PCM 16-bit 小端序编码正确")
 
-            expect(StandaloneSpeechEngine.parseHTTPResponse(Data(#"{"ok":true,"text":"  你好世界  "}"#.utf8)) == "你好世界",
+            func httpText(_ json: String) -> String? {
+                if case .text(let t) = StandaloneSpeechEngine.parseHTTPResponse(Data(json.utf8)) { return t }
+                return nil
+            }
+            func isHTTPEmpty(_ json: String) -> Bool {
+                if case .emptyTranscript = StandaloneSpeechEngine.parseHTTPResponse(Data(json.utf8)) { return true }
+                return false
+            }
+            func isHTTPInvalid(_ json: String) -> Bool {
+                if case .invalid = StandaloneSpeechEngine.parseHTTPResponse(Data(json.utf8)) { return true }
+                return false
+            }
+            expect(httpText(#"{"ok":true,"text":"  你好世界  "}"#) == "你好世界",
                    "HTTP ASR 正常响应解析")
-            expect(StandaloneSpeechEngine.parseHTTPResponse(Data(#"{"text":"  OpenAI 兼容响应  "}"#.utf8)) == "OpenAI 兼容响应",
+            expect(httpText(#"{"text":"  OpenAI 兼容响应  "}"#) == "OpenAI 兼容响应",
                    "OpenAI 兼容 ASR 响应解析")
-            expect(StandaloneSpeechEngine.parseHTTPResponse(Data(#"{"ok":false,"text":"ignored"}"#.utf8)) == nil,
+            expect(isHTTPInvalid(#"{"ok":false,"text":"ignored"}"#),
                    "HTTP ASR ok=false 触发降级")
-            expect(StandaloneSpeechEngine.parseHTTPResponse(Data(#"{"ok":true,"text":"   "}"#.utf8)) == nil,
-                   "HTTP ASR 空文本触发降级")
-            expect(StandaloneSpeechEngine.parseHTTPResponse(Data("not json".utf8)) == nil,
+            expect(isHTTPEmpty(#"{"ok":true,"text":"   "}"#),
+                   "HTTP ASR 200 空文本判为 emptyTranscript（不降级 Apple）")
+            expect(isHTTPEmpty(#"{"text":""}"#),
+                   "HTTP ASR 200 ok 缺省 + 空文本判为 emptyTranscript")
+            expect(isHTTPInvalid("not json"),
                    "HTTP ASR 非法 JSON 触发降级")
 
             nonisolated(unsafe) var fallbackCalled = false
@@ -1311,6 +1325,45 @@ enum SelfTest {
             )
             expect(fallbackCalled && gotResult?.engine == .appleOffline && gotResult?.text == "离线识别结果",
                    "HTTP ASR 失败时自动无感降级到 Apple 离线识别")
+
+            // ASR 兜底报错优化：HTTP 200 空文本 / 空音频直接报错，不触发 Apple 离线兜底。
+            for (caseName, noFallbackError): (String, StandaloneASRError) in [
+                ("HTTP 200 空文本", .emptyTranscript), ("空音频", .emptyAudio)
+            ] {
+                nonisolated(unsafe) var unexpectedFallback = false
+                nonisolated(unsafe) var finalError: Error?
+                StandaloneSpeechEngine.transcribeWithFallback(
+                    pcmData: Data([0, 0, 1, 0]),
+                    primary: { _, done in done(.failure(noFallbackError)) },
+                    onFallback: { unexpectedFallback = true },
+                    fallback: { _, done in done(.success(StandaloneASRResult(text: "不应走到这里", engine: .appleOffline, latencyMs: 1))) },
+                    completion: { res in if case .failure(let err) = res { finalError = err } }
+                )
+                let sameCase: Bool
+                if let e = finalError as? StandaloneASRError {
+                    switch (noFallbackError, e) {
+                    case (.emptyTranscript, .emptyTranscript), (.emptyAudio, .emptyAudio): sameCase = true
+                    default: sameCase = false
+                    }
+                } else { sameCase = false }
+                expect(!unexpectedFallback && sameCase,
+                       "\(caseName)直接报错且不触发 Apple 兜底")
+            }
+
+            // 主通道超时 + Apple 离线 Siri/听写禁用：最终错误必须同时含主原因与中文「听写」指引。
+            nonisolated(unsafe) var fallbackCalled2 = false
+            nonisolated(unsafe) var dualError: Error?
+            StandaloneSpeechEngine.transcribeWithFallback(
+                pcmData: Data([0, 0, 1, 0]),
+                primary: { _, done in done(.failure(StandaloneASRError.httpASRFailed("timeout"))) },
+                onFallback: { fallbackCalled2 = true },
+                fallback: { _, done in done(.failure(StandaloneASRError.offlineUnavailable("Siri/Dictation disabled, not authorized"))) },
+                completion: { res in if case .failure(let err) = res { dualError = err } }
+            )
+            let dualMessage = dualError?.localizedDescription ?? ""
+            expect(fallbackCalled2 && dualMessage.contains("timeout") &&
+                   dualMessage.contains("听写") && dualMessage.contains("系统设置"),
+                   "主失败 + Apple Siri/听写禁用：双层原因 + 中文听写指引", dualMessage)
 
             let sink = StandaloneSpeechSink(minDurationSeconds: 0.25)
             var discarded = false

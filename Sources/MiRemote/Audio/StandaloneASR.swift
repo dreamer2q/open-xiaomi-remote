@@ -35,19 +35,57 @@ struct StandaloneASRConfig: Sendable, Equatable {
 
 enum StandaloneASRError: Error, LocalizedError {
     case emptyAudio
+    case emptyTranscript
     case invalidEndpoint
     case missingToken
     case httpASRFailed(String)
     case offlineUnavailable(String)
+    /// 主通道失败且 Apple 离线兜底也失败：保留两层真实原因，文案由 errorDescription 统一整理。
+    case fallbackFailed(primary: String, offline: String)
 
     var errorDescription: String? {
         switch self {
         case .emptyAudio:                return "音频过短"
+        case .emptyTranscript:           return "未识别到有效语音"
         case .invalidEndpoint:           return "ASR 接口地址无效"
         case .missingToken:              return "未配置 ASR Token"
         case .httpASRFailed(let msg):    return "HTTP ASR 失败: \(msg)"
-        case .offlineUnavailable(let m): return "Apple 离线识别不可用: \(m)"
+        case .offlineUnavailable(let m): return "Apple 离线识别不可用: \(Self.offlineDescription(m))"
+        case .fallbackFailed(let primary, let offline):
+            return "\(primary)；\(Self.offlineDescription(offline))"
         }
+    }
+
+    /// Siri/听写被禁用或未授权时，把系统原始报错整理成可执行的中文指引，同时保留核心原因。
+    static func offlineDescription(_ raw: String) -> String {
+        let lower = raw.lowercased()
+        let disabledKeywords = ["siri", "dictation", "disabled", "not authorized", "notauthorized", "未授权", "被拒绝", "受限"]
+        if disabledKeywords.contains(where: { lower.contains($0) }) {
+            return "Apple 离线不可用（请在系统设置→键盘中开启「听写」，无需开启 Siri）：\(raw)"
+        }
+        return "Apple 离线识别不可用: \(raw)"
+    }
+
+    /// 从兜底错误中提取未经包装的原始原因，避免重复添加「Apple 离线识别不可用」前缀。
+    static func offlineRawDescription(_ error: Error) -> String {
+        if let e = error as? StandaloneASRError, case .offlineUnavailable(let m) = e { return m }
+        return error.localizedDescription
+    }
+
+    /// 供降级组合层使用：从任意主通道错误中提取稳定的中文原因文案。
+    static func primaryDescription(_ error: Error) -> String {
+        if let e = error as? StandaloneASRError {
+            switch e {
+            case .emptyAudio:          return "音频过短"
+            case .emptyTranscript:     return "未识别到有效语音"
+            case .invalidEndpoint:     return "ASR 接口地址无效"
+            case .missingToken:        return "未配置 ASR Token"
+            case .httpASRFailed(let m): return "HTTP ASR 失败: \(m)"
+            case .offlineUnavailable:  return e.localizedDescription
+            case .fallbackFailed:      return e.localizedDescription
+            }
+        }
+        return error.localizedDescription
     }
 }
 
@@ -256,15 +294,25 @@ enum StandaloneSpeechEngine {
         let error: String?
     }
 
+    /// HTTP ASR 响应解析结果：区分「服务端确认无文本」与「协议/JSON 错误或服务端显式失败」。
+    enum HTTPParseResult {
+        case text(String)
+        case emptyTranscript
+        case invalid
+    }
+
     /// 纯函数：解析 HTTP ASR 响应 JSON（兼容 `{"ok":true,"text":...}` 与 OpenAI `{"text":...}`）。
-    static func parseHTTPResponse(_ data: Data) -> String? {
+    /// HTTP 200 且 ok != false 但 text 为空/纯空白 → .emptyTranscript（静音/短音，不降级 Apple）。
+    static func parseHTTPResponse(_ data: Data) -> HTTPParseResult {
         guard let decoded = try? JSONDecoder().decode(HTTPASRResponse.self, from: data),
-              decoded.ok != false,
-              let text = decoded.text?.trimmingCharacters(in: .whitespacesAndNewlines),
-              !text.isEmpty else {
-            return nil
+              decoded.ok != false else {
+            return .invalid
         }
-        return text
+        guard let text = decoded.text?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !text.isEmpty else {
+            return .emptyTranscript
+        }
+        return .text(text)
     }
 
     /// 安全读取 Bearer Token（绝不打日志）。
@@ -329,9 +377,32 @@ enum StandaloneSpeechEngine {
             switch result {
             case .success(let res):
                 completion(.success(res))
-            case .failure:
+            case .failure(let primaryError):
+                // 静音/短音由主通道明确判空，不能再降级到 Apple 离线误报 Siri/听写错误刷屏。
+                if let asrError = primaryError as? StandaloneASRError,
+                   case .emptyTranscript = asrError {
+                    completion(.failure(asrError))
+                    return
+                }
+                if let asrError = primaryError as? StandaloneASRError,
+                   case .emptyAudio = asrError {
+                    completion(.failure(asrError))
+                    return
+                }
                 onFallback?()
-                fallback(pcmData, completion)
+                fallback(pcmData) { fallbackResult in
+                    switch fallbackResult {
+                    case .success:
+                        completion(fallbackResult)
+                    case .failure(let offlineError):
+                        let primaryReason = StandaloneASRError.primaryDescription(primaryError)
+                        let offlineReason = StandaloneASRError.offlineRawDescription(offlineError)
+                        completion(.failure(StandaloneASRError.fallbackFailed(
+                            primary: primaryReason,
+                            offline: offlineReason
+                        )))
+                    }
+                }
             }
         }
     }
@@ -366,12 +437,15 @@ enum StandaloneSpeechEngine {
                 completion(.failure(StandaloneASRError.httpASRFailed("HTTP \(code)")))
                 return
             }
-            guard let text = parseHTTPResponse(data) else {
-                completion(.failure(StandaloneASRError.httpASRFailed("响应解析失败或空文本")))
-                return
+            switch parseHTTPResponse(data) {
+            case .text(let text):
+                let ms = Int((DispatchTime.now().uptimeNanoseconds - startedAt) / 1_000_000)
+                completion(.success(StandaloneASRResult(text: text, engine: .httpASR, latencyMs: ms)))
+            case .emptyTranscript:
+                completion(.failure(StandaloneASRError.emptyTranscript))
+            case .invalid:
+                completion(.failure(StandaloneASRError.httpASRFailed("响应解析失败或服务返回错误")))
             }
-            let ms = Int((DispatchTime.now().uptimeNanoseconds - startedAt) / 1_000_000)
-            completion(.success(StandaloneASRResult(text: text, engine: .httpASR, latencyMs: ms)))
         }.resume()
     }
 
