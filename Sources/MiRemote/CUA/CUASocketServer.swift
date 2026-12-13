@@ -4,8 +4,13 @@ import ApplicationServices
 // MARK: - 本地 0600 Unix Domain Socket 服务端 & 客户端（供 CLI / 外部 Agent 复用）
 
 final class CUASocketServer: @unchecked Sendable {
+    /// 环境变量覆盖 socket 路径：仅给临时测试 / 多实例隔离用，未设置时与历史行为完全一致。
     static func defaultSocketPath() -> String {
-        FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+        if let override = ProcessInfo.processInfo.environment["MIREMOTE_CUA_SOCKET"],
+           !override.isEmpty {
+            return (override as NSString).expandingTildeInPath
+        }
+        return FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("MiRemote", isDirectory: true)
             .appendingPathComponent("cua.sock").path
     }
@@ -40,6 +45,8 @@ final class CUASocketServer: @unchecked Sendable {
 
     private func startLocked() {
         guard listenFD < 0 else { return }
+        // 兜底：accept 与 setsockopt 之间对端已关闭的竞态仍可能触发 SIGPIPE，进程级忽略。
+        signal(SIGPIPE, SIG_IGN)
         let dir = (path as NSString).deletingLastPathComponent
         try? FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
         unlink(path)
@@ -120,6 +127,10 @@ final class CUASocketServer: @unchecked Sendable {
                 break
             }
             _ = fcntl(clientFD, F_SETFD, FD_CLOEXEC)
+            // 客户端提前断开（如存活探测）时回写会触发 SIGPIPE 杀掉整个进程；
+            // 对端一旦关闭 setsockopt 就会失败，所以必须在 accept 当下设置。
+            var noSigPipe: Int32 = 1
+            setsockopt(clientFD, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, socklen_t(MemoryLayout<Int32>.size))
             DispatchQueue.global(qos: .userInitiated).async { [weak self] in
                 self?.handleClient(fd: clientFD)
             }
@@ -294,6 +305,8 @@ enum CUASocketClient {
         let fd = socket(AF_UNIX, SOCK_STREAM, 0)
         guard fd >= 0 else { return nil }
         defer { close(fd) }
+        var noSigPipe: Int32 = 1
+        setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, socklen_t(MemoryLayout<Int32>.size))
 
         var tv = timeval(tv_sec: timeoutSeconds, tv_usec: 0)
         setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))

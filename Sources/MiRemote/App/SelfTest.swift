@@ -2223,6 +2223,26 @@ enum SelfTest {
                        "CUA-8：AX 容器穿透不消耗有效深度且预算升级为 20/140/11000")
             }
 
+            // CUA-ONLY: socket 路径环境变量覆盖 + 存活监听探测（--cua-only 不得抢占现役通道）
+            do {
+                let tmpSock = "/tmp/miremote-cuaonly-selftest-\(getpid()).sock"
+                setenv("MIREMOTE_CUA_SOCKET", tmpSock, 1)
+                expect(CUASocketServer.defaultSocketPath() == tmpSock, "CUA-ONLY：MIREMOTE_CUA_SOCKET 覆盖默认 socket 路径")
+                expect(!CUAOnlyService.socketHasLiveListener(at: tmpSock), "CUA-ONLY：无监听者时探测为 false")
+                let svc = CUAOnlyService()
+                svc.start()
+                expect(CUAOnlyService.socketHasLiveListener(at: tmpSock), "CUA-ONLY：启动后探测到存活监听者")
+                var st = stat()
+                expect(stat(tmpSock, &st) == 0 && (st.st_mode & 0o777) == 0o600, "CUA-ONLY：socket 权限 0600")
+                let status = CUASocketClient.send(payload: ["cmd": "status"], socketPath: tmpSock, timeoutSeconds: 3)
+                expect((status?["ok"] as? Bool) == true && (status?["mode"] as? String) == "cua-only", "CUA-ONLY：status 可用且标记 cua-only")
+                let runResp = CUASocketClient.send(payload: ["cmd": "run", "prompt": "x"], socketPath: tmpSock, timeoutSeconds: 3)
+                expect((runResp?["ok"] as? Bool) == false, "CUA-ONLY：内置桌面助手 run 被拒绝")
+                svc.stop()
+                expect(access(tmpSock, F_OK) != 0, "CUA-ONLY：stop 后清理 socket 文件")
+                unsetenv("MIREMOTE_CUA_SOCKET")
+            }
+
             // CUA-9: CUAHUDController 报告态 OK 复制 / Back 关闭 + 网页 PageText 摘录 + 连续 scroll 纠偏提示
             do {
                 // 1) CUAHUDController 报告态交互

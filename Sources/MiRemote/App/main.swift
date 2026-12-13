@@ -20,6 +20,9 @@ var cliServiceMode = false
 var uiPreview = false
 var showWindowOnLaunch = false
 var showOnboardingOnLaunch = false
+// 无头桌面通道：只起 cua.sock，不碰遥控器 / hidutil / 语音 / UI。默认（无标志）行为不变。
+nonisolated(unsafe) var cuaOnlySignalSources: [DispatchSourceSignal] = []
+var cuaOnly = ProcessInfo.processInfo.environment["MIREMOTE_CUA_ONLY"] == "1"
 
 var args = startupArgs
 while let argument = args.first {
@@ -100,6 +103,8 @@ while let argument = args.first {
         opts.keys = true
     case "--ui-preview":
         uiPreview = true
+    case "--cua-only":
+        cuaOnly = true
     case "--show-window":
         showWindowOnLaunch = true
     case "--onboarding":
@@ -280,6 +285,7 @@ while let argument = args.first {
         print("miremote [--list-audio-devices] [--output <name>] [--wav <path>] [--gain <dB>] [--verbose]")
         print("         [--keys] [--config <path>] [--doubao] [--run-action '<action json>']")
         print("         [--cua '<prompt>'] [--cua-observe] [--cua-status] [--cua-cancel] [--cua-act '<json>'] [--cua-request-screen-recording]")
+        print("miremote --cua-only          无头桌面通道（仅 cua.sock，不接管遥控器；亦可设 MIREMOTE_CUA_ONLY=1，MIREMOTE_CUA_SOCKET 指定 socket 路径）")
         print("         [--doctor] [--onboarding] [--login-item on|off|status] [--claude-hooks install|uninstall|status]")
         exit(0)
     default:
@@ -317,6 +323,31 @@ func notifyRunningInstance(_ line: String) {
     guard connected else { return }
     let payload = Array((line + "\n").utf8)
     _ = payload.withUnsafeBytes { write(fd, $0.baseAddress, $0.count) }
+}
+
+// --cua-only：独立于单实例锁（锁只保护 hidutil / CGEventTap，本模式不碰二者），
+// 以「目标 socket 是否已有存活监听者」防止抢走现役通道。--doctor 等只读子命令已在上面 exit。
+if cuaOnly {
+    let service = CUAOnlyService()
+    if CUAOnlyService.socketHasLiveListener(at: service.socketPath) {
+        FileHandle.standardError.write("socket 已被其他进程占用，--cua-only 不抢占：\(service.socketPath)\n（可用 MIREMOTE_CUA_SOCKET 指定独立路径）\n".data(using: .utf8)!)
+        exit(1)
+    }
+    NSApplication.shared.setActivationPolicy(.accessory)
+    for sig in [SIGINT, SIGTERM] {
+        signal(sig, SIG_IGN)
+        let src = DispatchSource.makeSignalSource(signal: sig, queue: .main)
+        src.setEventHandler {
+            log("cua-only 退出中…")
+            service.stop()
+            exit(0)
+        }
+        src.resume()
+        cuaOnlySignalSources.append(src)
+    }
+    service.start()
+    NSApplication.shared.run()
+    exit(0)
 }
 
 // 两份长驻进程会同时争用 hidutil / CGEventTap，CLI 服务模式与 GUI 都要独占；

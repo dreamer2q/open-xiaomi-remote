@@ -115,7 +115,34 @@ chmod 600 ~/.config/open-xiaomi-remote/asr-api.token
 }
 ```
 
-如需自定义 socket 路径，可设置环境变量 `OPEN_XIAOMI_REMOTE_CUA_SOCK`。
+如需自定义 socket 路径，可设置环境变量 `MIREMOTE_CUA_SOCKET`（MCP 脚本仍兼容旧别名 `MIREMOTE_CUA_SOCK`）。
+
+### 在任意无遥控器的 Mac 上运行后台 Computer Use（`--cua-only`）
+
+这台 Mac 没有遥控器？只启动后台 Computer Use 通道：不接管蓝牙 / HID、不做 `hidutil` 映射、不含语音 / ASR 与浮层 HUD：
+
+```bash
+.build/open-xiaomi-remote --cua-only        # 或：MIREMOTE_CUA_ONLY=1 .build/open-xiaomi-remote
+# 可选：MIREMOTE_CUA_SOCKET=/path/to/test.sock 使用隔离的 socket
+```
+
+提供同样的 `0600` `cua.sock`（ScreenCaptureKit 单窗截图、AX、`CGEvent.postToPid`、隐私打码、三档安全护栏）。黄灯动作没有 HUD 可确认，一律拒绝（Fail-Closed）；目标 socket 已有存活监听者时拒绝启动，收到 `SIGTERM`/`SIGINT` 会清理 socket。请给实际运行的二进制或 `.app` 授予辅助功能 / 屏幕录制（`--cua-request-screen-recording`）。
+
+随后在 Claude Code / T3 Code 的 `~/.claude.json` 顶层 `mcpServers` 注册为 `macos-desktop`：
+
+```json
+{
+  "mcpServers": {
+    "macos-desktop": {
+      "type": "stdio",
+      "command": "/usr/bin/python3",
+      "args": ["/path/to/open-xiaomi-remote/scripts/cua_mcp_server.py"]
+    }
+  }
+}
+```
+
+共 9 个 `desktop_*` 工具（`desktop_status` 为只读连通性自检）。
 
 ---
 

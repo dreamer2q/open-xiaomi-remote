@@ -115,7 +115,34 @@ Add `scripts/cua_mcp_server.py` to any MCP-compatible client (e.g. Claude Deskto
 }
 ```
 
-Override the socket path via `OPEN_XIAOMI_REMOTE_CUA_SOCK` if needed.
+Override the socket path via `MIREMOTE_CUA_SOCKET` if needed (`MIREMOTE_CUA_SOCK` is kept as a legacy alias for the MCP script).
+
+### Headless Computer Use on any Mac (`--cua-only`)
+
+No remote on this Mac? Run only the background Computer Use channel — no Bluetooth/HID takeover, no `hidutil` remapping, no voice/ASR, no overlay HUD:
+
+```bash
+.build/open-xiaomi-remote --cua-only        # or: MIREMOTE_CUA_ONLY=1 .build/open-xiaomi-remote
+# optional: MIREMOTE_CUA_SOCKET=/path/to/test.sock to use an isolated socket
+```
+
+It serves the same `0600` `cua.sock` (single-window ScreenCaptureKit capture, AX, `CGEvent.postToPid`, privacy masking, three-tier safety guard). Yellow-tier actions have no HUD to confirm them, so they are denied (fail-closed). It refuses to start if the socket already has a live listener, and removes the socket on `SIGTERM`/`SIGINT`. Grant Accessibility / Screen Recording to the binary or `.app` you run (`--cua-request-screen-recording`).
+
+Then register the MCP server as `macos-desktop` in Claude Code / T3 Code (`~/.claude.json`, top-level `mcpServers`):
+
+```json
+{
+  "mcpServers": {
+    "macos-desktop": {
+      "type": "stdio",
+      "command": "/usr/bin/python3",
+      "args": ["/path/to/open-xiaomi-remote/scripts/cua_mcp_server.py"]
+    }
+  }
+}
+```
+
+It exposes 9 `desktop_*` tools (`desktop_status` is a safe read-only connectivity check).
 
 ---
 

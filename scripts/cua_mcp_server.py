@@ -244,8 +244,13 @@ TOOLS = [
 
 
 def get_socket_path() -> str:
-    env_path = os.environ.get("MIREMOTE_CUA_SOCK", "").strip()
-    return env_path if env_path else DEFAULT_SOCK_PATH
+    # MIREMOTE_CUA_SOCKET 与 Swift 端同名（--cua-only / 临时测试 socket）；
+    # MIREMOTE_CUA_SOCK 为历史别名，保持兼容。
+    for key in ("MIREMOTE_CUA_SOCKET", "MIREMOTE_CUA_SOCK"):
+        env_path = os.environ.get(key, "").strip()
+        if env_path:
+            return os.path.expanduser(env_path)
+    return DEFAULT_SOCK_PATH
 
 
 def query_cua_socket(
