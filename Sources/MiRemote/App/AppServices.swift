@@ -1,6 +1,7 @@
 import Foundation
 import AppKit
 import CoreGraphics
+import Carbon
 
 // M5：把原 main.swift 的接线逻辑抽成可复用的服务容器，
 // CLI 模式与 GUI 模式共用同一套接线，不复制两份。
@@ -351,6 +352,25 @@ final class VoiceBridgeApp: ATVVBridgeDelegate {
     private var sessionSwitchedMic = false
     private var sessionDoubao = false
     private var sessionStandalone = false
+    private(set) var remoteSpeechSession: UInt64?
+
+    // ATVV serial queue: restart the codec, not the cumulative PCM or HUD session.
+    func atvvVoiceResumed() {
+        decoder.reset(predictor: 0, stepIndex: 0)
+        post.reset()
+    }
+
+    func atvvVoiceCancelled() {
+        guard let id = remoteSpeechSession else { return }
+        remoteSpeechSession = nil
+        cfgLock.withLock {
+            sessionActive = false
+            sessionStandalone = false
+        }
+        if standaloneSink?.activeSession == id { standaloneSink?.cancelStream() }
+        extraOnlySink?.streamStopped()
+        onVoiceActive?(false)
+    }
 
     /// GUI 状态反馈钩子（ATVV 队列回调）。
     var onConnection: ((Bool, String?) -> Void)?
@@ -427,6 +447,7 @@ final class VoiceBridgeApp: ATVVBridgeDelegate {
         post.reset()
         if wantStandalone {
             standaloneSink?.streamStarted(sampleRate: 16000)
+            remoteSpeechSession = standaloneSink?.activeSession
             extraOnlySink?.streamStarted(sampleRate: 16000)
         } else {
             sink.streamStarted(sampleRate: 16000)
@@ -453,7 +474,8 @@ final class VoiceBridgeApp: ATVVBridgeDelegate {
             return r
         }()
         if didStandalone {
-            standaloneSink?.streamStopped()
+            if let id = remoteSpeechSession, standaloneSink?.activeSession == id { standaloneSink?.streamStopped() }
+            remoteSpeechSession = nil
             extraOnlySink?.streamStopped()
             return
         }
@@ -491,7 +513,8 @@ final class VoiceBridgeApp: ATVVBridgeDelegate {
             log("服务停止：语音会话仍在进行，强制收尾")
             onVoiceActive?(false)
             if didStandalone {
-                standaloneSink?.streamStopped()
+                if let id = remoteSpeechSession, standaloneSink?.activeSession == id { standaloneSink?.cancelStream() }
+                remoteSpeechSession = nil
                 extraOnlySink?.streamStopped()
             } else {
                 sink.streamStopped()
@@ -532,6 +555,7 @@ final class VoiceBridgeApp: ATVVBridgeDelegate {
         }
         let pcm = post.process(decoder.decode(frame))
         if isStandalone {
+            guard let id = remoteSpeechSession, standaloneSink?.activeSession == id else { return }
             standaloneSink?.write(pcm)
             extraOnlySink?.write(pcm)
         } else {
@@ -743,6 +767,7 @@ final class AppServices: @unchecked Sendable {
     let cuaObserver = DesktopObserver()
     let cuaExecutor = CUAExecutor()
     let externalAgentRunner = ExternalAgentRunner()
+    let executionHistory = ExecutionHistory()
     let cuaSocketServer = CUASocketServer()
     @MainActor let cuaHUD = CUAHUDController()
     let standaloneSink = StandaloneSpeechSink()
@@ -751,7 +776,7 @@ final class AppServices: @unchecked Sendable {
     @MainActor var voiceHUD: VoiceHUDController? {
         didSet {
             voiceHUD?.defaultTargetProvider = { [weak self] in
-                self?.resolvedDefaultVoiceTarget() ?? .desktopAgent
+                self?.resolvedDefaultVoiceTarget() ?? .friday
             }
             voiceHUD?.confirmBeforeSendProvider = { [weak self] in
                 self?.currentASRSettings().loop.confirmBeforeSend ?? true
@@ -759,14 +784,21 @@ final class AppServices: @unchecked Sendable {
             voiceHUD?.refineConfigProvider = { [weak self] in
                 self?.currentRefineConfig() ?? ASRRefineConfig()
             }
+            voiceHUD?.visibleTargetsProvider = { [weak self] in
+                VoiceTarget.visibleTargets(
+                    webhookEnabled: self?.currentASRSettings().loop.customWebhook.enabled ?? false)
+            }
+            voiceHUD?.onCancelRecording = { [weak self] session in
+                self?.bridge.cancelRemoteRecording(session: session)
+            }
             voiceHUD?.onCaptureChanged = { [weak self] _ in
                 self?.updateOverlayCapture()
             }
-            voiceHUD?.onSendToAgent = { [weak self] target, text, token in
-                self?.dispatchAgentSend(target: target, text: text, token: token)
+            voiceHUD?.onSendToAgent = { [weak self] run, payload, token in
+                self?.dispatchAgentSend(run, payload: payload, token: token)
             }
-            voiceHUD?.onInjectWindow = { [weak self] text in
-                self?.dispatchWindowInject(text: text)
+            voiceHUD?.onInjectWindow = { [weak self] run in
+                self?.dispatchWindowInject(run)
             }
             voiceHUD?.onDidSendToTarget = { [weak self] target in
                 self?.recordLastVoiceTarget(target)
@@ -802,7 +834,7 @@ final class AppServices: @unchecked Sendable {
     private var refineConfig = ASRRefineConfig()
     private var desktopAgentConfig = DesktopAgentConfig()
     private var loopSettings = VoiceLoopSettings()
-    private var lastConfigDefaultTarget: VoiceTarget = .desktopAgent
+    private var lastConfigDefaultTarget: VoiceTarget = .friday
     private var agentTriggerMode = "layer2_voice"
     private var globalHotkeyName: String? = nil
     private(set) var keyMapper: KeyMapperApp?
@@ -854,6 +886,7 @@ final class AppServices: @unchecked Sendable {
         let useStandalone = resolvedVoiceMode != "legacy_ime"
         self.asrConfig = StandaloneASRConfig.from(settings: settings)
         self.refineConfig = ASRRefineConfig.from(settings: settings)
+        ScreenContext.configure(settings: settings)
         self.desktopAgentConfig = DesktopAgentConfig.from(settings: settings)
         let initialLoop = VoiceLoopSettings.from(settings: settings)
         self.loopSettings = initialLoop
@@ -872,6 +905,21 @@ final class AppServices: @unchecked Sendable {
                                   standaloneSink: standaloneSink,
                                   extraSink: options.levelSink)
         bridge = ATVVBridge(delegate: voiceApp)
+        bridge.configureReleaseTail(settings)
+        bridge.onReleaseTail = { [weak self] session, active in
+            guard let self, self.standaloneSink.activeSession == session else { return }
+            self.standaloneSink.setFinishing(active)
+            DispatchQueue.main.async { [weak self] in
+                guard let hud = self?.voiceHUD, hud.speechSession == session else { return }
+                hud.setReleaseTail(active)
+            }
+        }
+        bridge.onRemoteCancel = { [weak self] session in
+            DispatchQueue.main.async {
+                guard let hud = self?.voiceHUD, hud.speechSession == session else { return }
+                hud.hide()
+            }
+        }
         health.log = { log("健康 \($0)") }
         voiceApp.onConnection = { [weak health] connected, _ in
             health?.setBLEConnected(connected)
@@ -894,23 +942,29 @@ final class AppServices: @unchecked Sendable {
         return desktopAgentConfig
     }
 
-    func dispatchDesktopAgent(
-        prompt: String,
+    private func dispatchDesktopAgent(
+        _ run: ExecutionRun, payload: String,
         completion: @escaping @Sendable (CUAExecutionResult) -> Void
     ) {
         let cfg = currentDesktopAgentConfig()
+        let save = historyWriter(for: run)
         log("CUA 启动外部 Agent 任务（model=\(cfg.model), maxTurns=\(cfg.maxTurns), timeout=\(Int(cfg.timeoutSeconds))s）")
         externalAgentRunner.run(
-            prompt: prompt,
+            prompt: payload,
             config: cfg,
             onProgress: { [weak self] event in
+                // The completion callback saves the final report before showing it.
+                switch event {
+                case .finished, .failed, .cancelled: return
+                default: break
+                }
                 DispatchQueue.main.async {
                     self?.cuaHUD.handleProgress(event)
                 }
             },
             completion: { [weak self] result in
-                let summary = CUAExecutor.sanitizeLogText(result.message, limit: 160)
-                log("CUA 完成：status=\(result.status), toolCalls=\(result.stepsCompleted), ms=\(result.totalDurationMs), msg=\(summary)")
+                save(result.message, result.ok ? nil : result.message, result.totalDurationMs)
+                log("CUA 完成：status=\(result.status), toolCalls=\(result.stepsCompleted), ms=\(result.totalDurationMs)")
                 DispatchQueue.main.async {
                     self?.cuaHUD.showReport(result)
                 }
@@ -958,10 +1012,10 @@ final class AppServices: @unchecked Sendable {
                 return self.keyMapper?.activeLayer == 2
             }
         }
-        standaloneSink.onStarted = { [weak self] _ in
+        standaloneSink.onStarted = { [weak self] _, session in
             log("独立 ASR 开始聆听")
             DispatchQueue.main.async {
-                self?.voiceHUD?.showListening()
+                self?.voiceHUD?.showListening(session: session)
             }
         }
         standaloneSink.onLevel = { [weak self] rms, elapsed in
@@ -969,16 +1023,18 @@ final class AppServices: @unchecked Sendable {
                 self?.voiceHUD?.updateLevel(rms: rms, elapsed: elapsed)
             }
         }
-        standaloneSink.onDiscardedShort = { [weak self] in
+        standaloneSink.onDiscardedShort = { [weak self] session in
             log("语音过短（<0.25s），已忽略误触")
             DispatchQueue.main.async {
+                guard self?.voiceHUD?.speechSession == session else { return }
                 self?.voiceHUD?.handleShortOrEmptyAudio()
             }
         }
-        standaloneSink.onCompletedPCM = { [weak self] pcmData, sampleRate, _, _ in
+        standaloneSink.onCompletedPCM = { [weak self] pcmData, sampleRate, _, _, session in
             guard let self else { return }
             let (asrCfg, _, _) = self.currentASRSettings()
             DispatchQueue.main.async {
+                guard self.voiceHUD?.speechSession == session else { return }
                 self.voiceHUD?.showRecognizing(engineHint: "HTTP ASR")
             }
             StandaloneSpeechEngine.transcribe(
@@ -987,12 +1043,14 @@ final class AppServices: @unchecked Sendable {
                 config: asrCfg,
                 onPartial: { [weak self] text, engine in
                     DispatchQueue.main.async {
+                        guard self?.voiceHUD?.speechSession == session else { return }
                         self?.voiceHUD?.updatePartialResult(text: text, engine: engine)
                     }
                 },
                 onFallbackToOffline: { [weak self] in
                     log("HTTP ASR 不可达或未配置，自动降级 Apple 离线语音兜底")
                     DispatchQueue.main.async {
+                        guard self?.voiceHUD?.speechSession == session else { return }
                         self?.voiceHUD?.showRecognizing(engineHint: "Apple 离线兜底")
                     }
                 },
@@ -1000,14 +1058,14 @@ final class AppServices: @unchecked Sendable {
                     guard let self else { return }
                     switch result {
                     case .success(let res):
-                        log("ASR[\(res.engine.rawValue) \(res.latencyMs)ms] → \(res.text)")
+                        log("ASR[\(res.engine.rawValue) \(res.latencyMs)ms]")
                         DispatchQueue.main.async {
-                            self.voiceHUD?.handleASRResult(text: res.text, engine: res.engine, latencyMs: res.latencyMs)
+                            self.voiceHUD?.handleASRResult(text: res.text, engine: res.engine, latencyMs: res.latencyMs, session: session)
                         }
                     case .failure(let err):
                         log("ASR 识别失败: \(err.localizedDescription)")
                         DispatchQueue.main.async {
-                            self.voiceHUD?.handleASRFailed(err.localizedDescription)
+                            self.voiceHUD?.handleASRFailed(err.localizedDescription, session: session)
                         }
                     }
                 }
@@ -1015,9 +1073,28 @@ final class AppServices: @unchecked Sendable {
         }
     }
 
+    private func historyWriter(for run: ExecutionRun) -> @Sendable (String, String?, Int?) -> Void {
+        let (asr, loop, _) = currentASRSettings()
+        let tokenPaths = Set([asr.tokenPath, currentRefineConfig().tokenPath, loop.customWebhook.tokenPath])
+        let secrets = tokenPaths.compactMap { CustomWebhookBridge.loadToken(from: $0) }
+            + ExecutionHistory.environmentSecrets()
+        return { [history = executionHistory] result, error, elapsed in
+            do { try history.append(run, result: result, error: error, elapsedMs: elapsed, secrets: secrets) }
+            catch { log("执行历史写入失败（\((error as NSError).code)）") }
+        }
+    }
+
     @MainActor
-    private func dispatchWindowInject(text: String) {
-        let injected = TextInjector.inject(text)
+    private func dispatchWindowInject(_ run: ExecutionRun) {
+        var record = run
+        if IsSecureEventInputEnabled() {
+            record.finalInput = "[安全输入，不记录内容]"
+            record.voice.rawTranscript = nil
+            record.voice.refinedTranscript = nil
+        }
+        let save = historyWriter(for: record)
+        let injected = TextInjector.inject(run.finalInput)
+        save(injected ? "已向当前窗口提交输入" : "", injected ? nil : "未能提交输入", nil)
         let autoReturn = currentASRSettings().loop.windowAutoReturn
         if injected && autoReturn {
             DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(60)) {
@@ -1026,18 +1103,26 @@ final class AppServices: @unchecked Sendable {
         }
     }
 
-    func dispatchAgentSend(target: VoiceTarget, text: String, token: UUID) {
+    private func dispatchAgentSend(_ run: ExecutionRun, payload: String, token: UUID) {
+        let target = run.target
         if target == .desktopAgent {
-            dispatchDesktopAgent(prompt: text) { _ in }
+            dispatchDesktopAgent(run, payload: payload) { _ in }
             return
         }
         let (_, loopCfg, _) = currentASRSettings()
-        CustomWebhookBridge.send(text: text, config: loopCfg.customWebhook, dryRun: false) { [weak self] res in
+        if target.isTwinBridgeTarget {
+            sendViaTwinBridge(run, payload: payload, agentCfg: loopCfg.config(for: target), loopCfg: loopCfg, token: token)
+            return
+        }
+        let save = historyWriter(for: run)
+        CustomWebhookBridge.send(text: payload, config: loopCfg.customWebhook, dryRun: false) { [weak self] res in
+            save(res.replyText ?? (res.ok ? "已投递，未返回正文" : ""),
+                 res.ok ? nil : (res.errorMessage ?? "发送失败"), nil)
             guard let self else { return }
             if res.ok {
                 DispatchQueue.main.async {
                     if let reply = res.replyText, !reply.isEmpty {
-                        log("收到自定义 Webhook 回复: \(reply)")
+                        log("收到自定义 Webhook 回复")
                         self.voiceHUD?.handleAgentReply(token: token, replyText: reply)
                     } else {
                         log("已投递给自定义 Webhook")
@@ -1049,6 +1134,61 @@ final class AppServices: @unchecked Sendable {
                 log("自定义 Webhook 投递失败: \(err)")
                 DispatchQueue.main.async {
                     self.voiceHUD?.handleAgentFailed(token: token, error: err)
+                }
+            }
+        }
+    }
+
+    /// Friday / 数字分身：SSH → 已配置主机的 `t3-user-send`，stdin 投递文本。
+    private func sendViaTwinBridge(_ run: ExecutionRun, payload: String,
+                                   agentCfg: TwinConfig,
+                                   loopCfg: VoiceLoopSettings,
+                                   token: UUID) {
+        let target = run.target
+        let save = historyWriter(for: run)
+        TwinBridge.send(
+            text: payload,
+            config: agentCfg,
+            captureBaseline: loopCfg.waitForReply,
+            dryRun: false
+        ) { [weak self] res in
+            if res.ok {
+                if !loopCfg.waitForReply {
+                    save("已异步投递（未等待回复）", nil, nil)
+                    log("已异步投递给 \(target.displayName)")
+                    DispatchQueue.main.async {
+                        self?.voiceHUD?.handleAgentSentAsync(token: token, target: target)
+                    }
+                    return
+                }
+                log("已直通 \(target.displayName)")
+                TwinBridge.pollReply(
+                    baseline: res.baseline,
+                    config: agentCfg,
+                    maxSeconds: 90,
+                    intervalSeconds: 2.0,
+                    onProgress: { [weak self] elapsed in
+                        DispatchQueue.main.async {
+                            self?.voiceHUD?.updateSendingProgress(token: token, elapsedSeconds: elapsed)
+                        }
+                    },
+                    onReply: { [weak self] reply in
+                        save(reply?.text ?? "", reply == nil ? "已投递，等待回复超时" : nil, nil)
+                        DispatchQueue.main.async {
+                            if let reply {
+                                self?.voiceHUD?.handleAgentReply(token: token, replyText: reply.text)
+                            } else {
+                                self?.voiceHUD?.handleAgentTimeout(token: token)
+                            }
+                        }
+                    }
+                )
+            } else {
+                let err = res.errorMessage ?? "发送失败"
+                save("", err, nil)
+                log("直通 \(target.displayName) 失败")
+                DispatchQueue.main.async {
+                    self?.voiceHUD?.handleAgentFailed(token: token, error: err)
                 }
             }
         }
@@ -1237,7 +1377,7 @@ final class AppServices: @unchecked Sendable {
                 completion(CUAExecutionResult(ok: false, status: "failed", message: "服务不可用", stepsCompleted: 0, model: DesktopAgentConfig.defaultModel, totalDurationMs: 0, steps: []))
                 return
             }
-            self.dispatchDesktopAgent(prompt: prompt, completion: completion)
+            self.dispatchDesktopAgent(ExecutionRun(target: .desktopAgent, finalInput: prompt), payload: prompt, completion: completion)
         }
         cuaSocketServer.onAct = { [weak self] actionName, args, completion in
             guard let self else {
@@ -1338,6 +1478,7 @@ final class AppServices: @unchecked Sendable {
 
         let newASR = StandaloneASRConfig.from(settings: config.settings)
         let newRefine = ASRRefineConfig.from(settings: config.settings)
+        ScreenContext.configure(settings: config.settings)
         let newDesktopAgent = DesktopAgentConfig.from(settings: config.settings)
         let newLoop = VoiceLoopSettings.from(settings: config.settings)
         let newTrigger = config.settings.agentVoiceTrigger ?? "layer2_voice"
@@ -1361,6 +1502,7 @@ final class AppServices: @unchecked Sendable {
                 self?.voiceHUD?.syncTargetFromConfig(newLoop.defaultTarget)
             }
         }
+        bridge.configureReleaseTail(config.settings)
         voiceApp.standaloneASR = useStandalone
         DispatchQueue.main.async { [weak self] in
             self?.globalHotkey?.configure(hotkeyName: newHotkey)

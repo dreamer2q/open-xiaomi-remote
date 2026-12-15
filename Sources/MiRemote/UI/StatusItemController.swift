@@ -16,14 +16,17 @@ final class StatusItemController: NSObject, NSPopoverDelegate {
     private var statusItem: NSStatusItem?
     private var popover: NSPopover?
     private let model: AppModel
+    private let history: ExecutionHistory
+    private var historyWindow: NSWindow?
     private var cancellables: Set<AnyCancellable> = []
 
     var onOpenWindow: (() -> Void)?
     var onOpenOnboarding: (() -> Void)?
     var onQuit: (() -> Void)?
 
-    init(model: AppModel) {
+    init(model: AppModel, history: ExecutionHistory) {
         self.model = model
+        self.history = history
         super.init()
         // 任一状态变化 → 重绘图标与菜单
         model.objectWillChange
@@ -151,7 +154,16 @@ final class StatusItemController: NSObject, NSPopoverDelegate {
                     self?.popover?.performClose(nil)
                     self?.onOpenOnboarding?()
                 },
-                onQuit: { [weak self] in self?.onQuit?() })
+                onQuit: { [weak self] in self?.onQuit?() },
+                recentRuns: recentRuns(),
+                onShowRun: { [weak self] run in
+                    self?.popover?.performClose(nil)
+                    self?.showRun(run)
+                },
+                onOpenHistory: { [weak self] in
+                    self?.popover?.performClose(nil)
+                    self?.openHistoryDirectory()
+                })
                 .environmentObject(model))
         hosting.view.appearance = appearance
         p.contentViewController = hosting
@@ -183,10 +195,97 @@ final class StatusItemController: NSObject, NSPopoverDelegate {
         health.target = self
         menu.addItem(health)
         menu.addItem(.separator())
+        let historyItem = NSMenuItem(title: "最近执行历史", action: nil, keyEquivalent: "")
+        let historyMenu = NSMenu()
+        let runs = recentRuns()
+        if runs.isEmpty {
+            let empty = NSMenuItem(title: "暂无执行记录", action: nil, keyEquivalent: "")
+            historyMenu.addItem(empty)
+        }
+        for run in runs {
+            let item = NSMenuItem(title: Self.runLabel(run), action: #selector(openRun(_:)), keyEquivalent: "")
+            item.target = self
+            item.representedObject = run
+            historyMenu.addItem(item)
+        }
+        historyItem.submenu = historyMenu
+        menu.addItem(historyItem)
+        let directoryItem = NSMenuItem(title: "打开历史记录目录", action: #selector(openHistoryDirectory), keyEquivalent: "")
+        directoryItem.target = self
+        menu.addItem(directoryItem)
+        menu.addItem(.separator())
         let quit = NSMenuItem(title: "退出 OpenXiaomiRemote", action: #selector(quit), keyEquivalent: "q")
         quit.target = self
         menu.addItem(quit)
         return menu
+    }
+
+    private func recentRuns() -> [ExecutionRecord] {
+        do { return try history.recent() }
+        catch {
+            log("无法读取执行历史（\((error as NSError).code)）")
+            return []
+        }
+    }
+
+    static func runLabel(_ run: ExecutionRecord) -> String {
+        let summary = (run.resultText.isEmpty ? (run.errorMessage ?? run.finalInput) : run.resultText)
+            .split(whereSeparator: \.isWhitespace).joined(separator: " ")
+        let time = run.timestamp.prefix(16).replacingOccurrences(of: "T", with: " ")
+        return "\(time)  \(run.target.title)  \(String(summary.prefix(36)))\(summary.count > 36 ? "…" : "")"
+    }
+
+    @objc private func openRun(_ sender: NSMenuItem) {
+        if let run = sender.representedObject as? ExecutionRecord { showRun(run) }
+    }
+
+    @objc func openHistoryDirectory() {
+        do {
+            try history.prepareDirectory()
+            if NSWorkspace.shared.open(history.directory) { return }
+        } catch {
+            log("无法打开执行历史目录（\((error as NSError).code)）")
+        }
+        let alert = NSAlert()
+        alert.messageText = "无法打开历史记录目录"
+        alert.informativeText = "请检查应用数据目录的访问权限。"
+        alert.runModal()
+    }
+
+    private func showRun(_ run: ExecutionRecord) {
+        let window = historyWindow ?? NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 620, height: 400),
+            styleMask: [.titled, .closable, .resizable], backing: .buffered, defer: false)
+        let result = run.resultText.isEmpty ? (run.errorMessage ?? "无返回内容") : run.resultText
+        let distinctError = run.errorMessage.flatMap { $0 == result ? nil : $0 }
+        window.title = "执行记录：\(run.target.title)"
+        window.isReleasedWhenClosed = false
+        window.contentViewController = NSHostingController(rootView:
+            VStack(alignment: .leading, spacing: 12) {
+                Text("\(run.timestamp)  ·  \(run.status == .success ? "成功" : "失败")")
+                    .font(.caption).foregroundStyle(.secondary)
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 12) {
+                        Text("输入").font(.headline)
+                        Text(verbatim: run.finalInput)
+                        Divider()
+                        Text("结果").font(.headline)
+                        Text(verbatim: result)
+                        if let distinctError { Text(verbatim: distinctError).foregroundStyle(.secondary) }
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .textSelection(.enabled)
+                }
+                HStack {
+                    Spacer()
+                    Button("复制结果") { TextInjector.copyToClipboard(result) }
+                    Button("关闭") { [weak window] in window?.close() }
+                }
+            }.padding(20))
+        if historyWindow == nil { window.center() }
+        historyWindow = window
+        NSApp.activate(ignoringOtherApps: true)
+        window.makeKeyAndOrderFront(nil)
     }
 
     @objc private func openWindow() { onOpenWindow?() }
@@ -206,6 +305,9 @@ struct StatusPanelView: View {
     var onHealthCheck: () -> Void
     var onOpenOnboarding: () -> Void
     var onQuit: () -> Void
+    var recentRuns: [ExecutionRecord]
+    var onShowRun: (ExecutionRecord) -> Void
+    var onOpenHistory: () -> Void
 
     var body: some View {
         VStack(alignment: .leading, spacing: Spacing.intra) {
@@ -233,6 +335,14 @@ struct StatusPanelView: View {
                 .pickerStyle(.segmented)
                 .labelsHidden()
             }
+            Divider()
+            Menu("最近执行历史") {
+                if recentRuns.isEmpty { Text("暂无执行记录") }
+                ForEach(recentRuns) { run in
+                    Button(StatusItemController.runLabel(run)) { onShowRun(run) }
+                }
+            }
+            Button("打开历史记录目录", action: onOpenHistory)
             Divider()
             HStack(spacing: Spacing.intra) {
                 Button("设置", action: onOpenWindow)

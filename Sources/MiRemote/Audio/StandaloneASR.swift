@@ -109,6 +109,9 @@ final class StandaloneSpeechSink: PCMSink, @unchecked Sendable {
     private var active = false
     private var sessionAgentMode = false
     private var sessionID: UInt64 = 0
+    var activeSession: UInt64? { lock.withLock { active ? sessionID : nil } }
+    private var finishing = false
+    func setFinishing(_ value: Bool) { lock.withLock { finishing = value } }
     private var lastPartialSampleCount = 0
     private var partialInFlight = false
     private var partialTimer: DispatchSourceTimer?
@@ -119,11 +122,11 @@ final class StandaloneSpeechSink: PCMSink, @unchecked Sendable {
 
     /// 会话开始时查询当前是否处于直通 AI Agent 触发态。
     var resolveAgentMode: (() -> Bool)?
-    var onStarted: ((_ agentMode: Bool) -> Void)?
+    var onStarted: ((_ agentMode: Bool, _ session: UInt64) -> Void)?
     var onLevel: ((_ rms: Float, _ elapsedSeconds: TimeInterval) -> Void)?
     var onPartialResult: ((_ text: String, _ engine: StandaloneASREngineKind) -> Void)?
-    var onCompletedPCM: ((_ pcmData: Data, _ sampleRate: Double, _ durationSeconds: TimeInterval, _ agentMode: Bool) -> Void)?
-    var onDiscardedShort: (() -> Void)?
+    var onCompletedPCM: ((_ pcmData: Data, _ sampleRate: Double, _ durationSeconds: TimeInterval, _ agentMode: Bool, _ session: UInt64) -> Void)?
+    var onDiscardedShort: ((UInt64) -> Void)?
     var partialConfigProvider: (() -> StandaloneASRConfig)?
     var partialRecognizer: PartialRecognizer = { pcmData, sampleRate, config, onPartial, completion in
         StandaloneSpeechEngine.transcribePartial(
@@ -150,6 +153,7 @@ final class StandaloneSpeechSink: PCMSink, @unchecked Sendable {
         self.active = true
         self.sessionAgentMode = agent
         self.sessionID &+= 1
+        finishing = false
         self.lastPartialSampleCount = 0
         self.partialInFlight = false
         self.partialTimer?.cancel()
@@ -165,8 +169,9 @@ final class StandaloneSpeechSink: PCMSink, @unchecked Sendable {
             self.partialTimer = timer
             timer.resume()
         }
+        let session = sessionID
         lock.unlock()
-        onStarted?(agent)
+        onStarted?(agent, session)
     }
 
     func write(_ batch: [Int16]) {
@@ -197,7 +202,7 @@ final class StandaloneSpeechSink: PCMSink, @unchecked Sendable {
     /// 检查是否满足单飞滑窗转写条件，满足则拍取 PCM 快照发起 partial 请求。
     func pollPartialTick() {
         lock.lock()
-        guard active, !partialInFlight, onPartialResult != nil else {
+        guard active, !finishing, !partialInFlight, onPartialResult != nil else {
             lock.unlock()
             return
         }
@@ -251,11 +256,15 @@ final class StandaloneSpeechSink: PCMSink, @unchecked Sendable {
         }
     }
 
-    func streamStopped() {
+    func streamStopped() { endStream(discard: false) }
+    func cancelStream() { endStream(discard: true) }
+
+    private func endStream(discard: Bool) {
         lock.lock()
         guard active else { lock.unlock(); return }
         active = false
         // 递增 sessionID，确保任何在途或迟到的 partial 回包都被安全丢弃
+        let session = sessionID
         sessionID &+= 1
         partialInFlight = false
         partialTimer?.cancel()
@@ -266,13 +275,14 @@ final class StandaloneSpeechSink: PCMSink, @unchecked Sendable {
         samples.removeAll(keepingCapacity: false)
         lock.unlock()
 
+        guard !discard else { return }
         let duration = Double(captured.count) / rate
         if duration < minDurationSeconds || captured.isEmpty {
-            onDiscardedShort?()
+            onDiscardedShort?(session)
             return
         }
         let data = Self.pcmData(from: captured)
-        onCompletedPCM?(data, rate, duration, agent)
+        onCompletedPCM?(data, rate, duration, agent, session)
     }
 
     /// 纯函数：将 `[Int16]` 编码为 16-bit 小端序 Raw PCM `Data`。

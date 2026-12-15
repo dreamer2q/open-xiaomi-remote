@@ -174,8 +174,11 @@ final class ExternalAgentRunner: @unchecked Sendable {
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: execPath)
 
+        // Keep attached window text out of process listings and the separate CUA audit log.
+        let hasContext = prompt.contains("\n[当前屏幕上下文]\n")
+        let input = hasContext ? Pipe() : nil
         var args = [
-            "-p", prompt,
+            "-p",
             "--output-format", "stream-json",
             "--verbose",
             "--mcp-config", mcpConfigPath,
@@ -186,6 +189,7 @@ final class ExternalAgentRunner: @unchecked Sendable {
             "--no-session-persistence",
             "--append-system-prompt", Self.systemPrompt
         ]
+        if input == nil { args.insert(prompt, at: 1) }
         if !config.externalAgentModel.isEmpty {
             args.append(contentsOf: ["--model", config.externalAgentModel])
         }
@@ -207,7 +211,8 @@ final class ExternalAgentRunner: @unchecked Sendable {
 
         let outPipe = Pipe()
         let errPipe = Pipe()
-        proc.standardInput = FileHandle.nullDevice
+        if let input { proc.standardInput = input }
+        else { proc.standardInput = FileHandle.nullDevice }
         proc.standardOutput = outPipe
         proc.standardError = errPipe
 
@@ -261,6 +266,14 @@ final class ExternalAgentRunner: @unchecked Sendable {
             return
         }
 
+        if let input {
+            let writer = input.fileHandleForWriting
+            DispatchQueue.global(qos: .userInitiated).async {
+                defer { try? writer.close() }
+                _ = fcntl(writer.fileDescriptor, F_SETNOSIGPIPE, 1)
+                try? writer.write(contentsOf: Data(prompt.utf8))
+            }
+        }
         proc.waitUntilExit()
         timeoutWork.cancel()
         outPipe.fileHandleForReading.readabilityHandler = nil
@@ -431,9 +444,7 @@ final class ExternalAgentRunner: @unchecked Sendable {
             "status": status,
             "ok": ok,
             "toolCalls": steps,
-            "durationMs": durationMs,
-            "prompt": CUAExecutor.sanitizeLogText(prompt, limit: 80),
-            "message": CUAExecutor.sanitizeLogText(message, limit: 200)
+            "durationMs": durationMs
         ]
         CUAExecutor.appendAuditJSONL(entry, to: logPath)
 

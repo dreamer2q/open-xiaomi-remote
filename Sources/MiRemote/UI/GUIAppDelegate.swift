@@ -56,6 +56,7 @@ final class GUIAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         let center = OverlayCenter(model: model, services: services)
         overlayCenter = center
         let hud = VoiceHUDController()
+        hud.captureScreen = ScreenContextCapture.start
         hud.onWillActivate = { [weak center] in center?.close() }
         voiceHUD = hud
         services.voiceHUD = hud
@@ -73,7 +74,8 @@ final class GUIAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
 
         // 状态三件套
-        statusController = StatusItemController(model: model)
+        statusController = StatusItemController(model: model, history: services.executionHistory)
+        services.cuaHUD.onOpenHistory = { [weak self] in self?.statusController?.openHistoryDirectory() }
         statusController?.onOpenWindow = { [weak self] in self?.showWindow() }
         statusController?.onOpenOnboarding = { [weak self] in self?.showOnboarding() }
         statusController?.onQuit = { NSApp.terminate(nil) }

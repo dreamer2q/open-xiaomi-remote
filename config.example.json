@@ -5,6 +5,7 @@
     "doubleMs": 250,
     "deleteAllOnHold": false,
     "voiceMode": "standalone_asr",
+    "voiceReleaseTailMs": 1500,
     "asrEndpoint": "https://api.example.com/api/asr/transcribe",
     "asrTokenPath": "~/.config/open-xiaomi-remote/asr-api.token",
     "globalVoiceHotkey": "off",

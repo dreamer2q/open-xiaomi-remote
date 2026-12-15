@@ -61,7 +61,7 @@ struct VoiceLoopMachine: Sendable {
 
     private(set) var phase: VoiceLoopPhase = .idle
     private(set) var draftSegments: [String] = []
-    private(set) var currentTarget: VoiceTarget = .desktopAgent
+    private(set) var currentTarget: VoiceTarget = .friday
     private(set) var lastSentTarget: VoiceTarget?
     private(set) var partialText: String = ""
     private(set) var partialEngine: StandaloneASREngineKind?
@@ -74,6 +74,13 @@ struct VoiceLoopMachine: Sendable {
     private var refineProviderLabel: String?
     private var lastEngine: StandaloneASREngineKind?
     private var lastLatencyMs: Int?
+    private var runTranscripts: [String] = []
+    private var runRefinedTranscript: String?
+
+    var runInput: VoiceRunInput {
+        VoiceRunInput(rawTranscript: runTranscripts.isEmpty ? nil : runTranscripts.joined(separator: "\n"),
+                      refinedTranscript: runRefinedTranscript, asrLatencyMs: lastLatencyMs)
+    }
 
     var canToggleRefineOriginal: Bool {
         guard let raw = rawDraftText, let refined = refinedDraftText else { return false }
@@ -102,6 +109,10 @@ struct VoiceLoopMachine: Sendable {
         partialText = ""
         partialEngine = nil
         resetRefineState()
+        if case .draft = phase {} else {
+            runTranscripts = []
+            runRefinedTranscript = nil
+        }
         switch phase {
         case .draft(let segs, let target, let eng, let lat, _, _):
             draftSegments = segs
@@ -179,6 +190,8 @@ struct VoiceLoopMachine: Sendable {
         currentTarget = target
         lastEngine = engine
         lastLatencyMs = latencyMs
+        runTranscripts.append(rawText.trimmingCharacters(in: .whitespacesAndNewlines))
+        runRefinedTranscript = nil
 
         if !confirmBeforeSend && draftSegments.isEmpty {
             resetRefineState()
@@ -224,9 +237,9 @@ struct VoiceLoopMachine: Sendable {
         return .none
     }
 
-    mutating func switchTarget(delta: Int) {
+    mutating func switchTarget(delta: Int, visibleTargets: [VoiceTarget] = VoiceTarget.allCases) {
         guard case .draft(let segs, let target, let eng, let lat, let scroll, _) = phase else { return }
-        let next = delta >= 0 ? target.next() : target.previous()
+        let next = target.stepped(by: delta, within: visibleTargets)
         currentTarget = next
         phase = .draft(segments: segs, target: next, engine: eng, latencyMs: lat, scrollIndex: scroll, notice: nil)
     }
@@ -298,6 +311,7 @@ struct VoiceLoopMachine: Sendable {
         rawDraftSegments = segs
         rawDraftText = currentText
         refinedDraftText = refined
+        runRefinedTranscript = refined
         refineProviderLabel = result.providerDisplayLabel
         draftSegments = [refined]
         refineStatus = .refined(providerLabel: refineProviderLabel, showingRefined: true)
@@ -418,6 +432,8 @@ struct VoiceLoopMachine: Sendable {
             resetRefineState()
             if segs.count > 1 {
                 segs.removeLast()
+                if !runTranscripts.isEmpty { runTranscripts.removeLast() }
+                runRefinedTranscript = nil
                 draftSegments = segs
                 phase = .draft(
                     segments: segs,
@@ -530,10 +546,18 @@ final class VoiceHUDState: ObservableObject {
     @Published var phase: VoiceLoopPhase = .idle
     @Published var levelBars: [Float] = Array(repeating: 0.08, count: 14)
     @Published var elapsedSeconds: TimeInterval = 0
+    @Published var finishing = false
     @Published var partialText: String = ""
     @Published var existingDraftText: String = ""
     @Published var refineStatus: VoiceLoopMachine.RefineStatus = .idle
     @Published var canToggleRefineOriginal: Bool = false
+    /// 顶部目标栏可见胶囊（自定义 Webhook 未启用时隐藏）。
+    @Published var visibleTargets: [VoiceTarget] = VoiceTarget.allCases
+    @Published var context = ScreenContextChoice()
+
+    var liveText: String {
+        [existingDraftText, partialText].filter { !$0.isEmpty }.joined(separator: "\n")
+    }
 }
 
 @MainActor
@@ -543,6 +567,10 @@ final class VoiceHUDController {
     private let refiner: ASRRefiner
     private var activeRefineCancel: ASRRefiner.CancelHandler?
     private var panel: VoiceHUDPanel?
+    private let presentUI: Bool
+    private var requestedFrame: CGRect?
+    var panelFrame: CGRect? { panel?.frame }
+    private(set) var frameUpdateCount = 0
     private var previousFrontmostApp: NSRunningApplication?
     private var windowInjectWork: DispatchWorkItem?
     private var dismissWork: DispatchWorkItem?
@@ -556,17 +584,62 @@ final class VoiceHUDController {
 
     private var activeSendToken: UUID?
 
-    var defaultTargetProvider: () -> VoiceTarget = { .desktopAgent }
+    var defaultTargetProvider: () -> VoiceTarget = { .friday }
     var confirmBeforeSendProvider: () -> Bool = { true }
     var refineConfigProvider: () -> ASRRefineConfig = { ASRRefineConfig() }
+    var visibleTargetsProvider: () -> [VoiceTarget] = { VoiceTarget.allCases }
 
-    init(refiner: ASRRefiner = ASRRefiner()) {
+    init(refiner: ASRRefiner = ASRRefiner(), presentUI: Bool = true) {
+        self.presentUI = presentUI
         self.refiner = refiner
     }
     var onCaptureChanged: ((Bool) -> Void)?
     var onWillActivate: (() -> Void)?
-    var onSendToAgent: ((VoiceTarget, String, UUID) -> Void)?
-    var onInjectWindow: ((String) -> Void)?
+    var onSendToAgent: ((ExecutionRun, String, UUID) -> Void)?
+    var captureScreen: ((@escaping @MainActor (ScreenContext?) -> Void) -> Void)?
+    private var captureID: UUID?
+    private(set) var speechSession: UInt64?
+
+    var onCancelRecording: ((UInt64) -> Void)?
+    private var escapeMonitors: [Any] = []
+
+    func setReleaseTail(_ active: Bool) {
+        guard active != state.finishing else { return }
+        if active {
+            guard case .listening = machine.phase else { return }
+            if let monitor = NSEvent.addGlobalMonitorForEvents(matching: .keyDown, handler: { [weak self] event in
+                if event.keyCode == 53 { self?.cancelTail() }
+            }) { escapeMonitors.append(monitor) }
+            if let monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown, handler: { [weak self] event in
+                guard event.keyCode == 53 else { return event }
+                self?.cancelTail()
+                return nil
+            }) { escapeMonitors.append(monitor) }
+        } else {
+            escapeMonitors.forEach { NSEvent.removeMonitor($0) }
+            escapeMonitors.removeAll()
+        }
+        state.finishing = active
+    }
+
+    func cancelTail() {
+        if state.finishing { hide() }
+    }
+
+    private func clearContext() {
+        setReleaseTail(false)
+        captureID = nil
+        speechSession = nil
+        state.context = ScreenContextChoice()
+    }
+
+    private func updateContext() {
+        guard case .draft(let segments, let target, _, _, _, _) = machine.phase else { return }
+        let draft = segments.joined(separator: "\n")
+        let intentText = machine.hasManualEdit ? draft : (machine.runInput.rawTranscript ?? draft)
+        state.context.update(target: target, text: intentText)
+    }
+    var onInjectWindow: ((ExecutionRun) -> Void)?
     var onOpenWeb: ((VoiceTarget) -> Void)?
     var onDidSendToTarget: ((VoiceTarget) -> Void)?
     var onPhaseChanged: ((VoiceLoopPhase, String) -> Void)?
@@ -582,7 +655,15 @@ final class VoiceHUDController {
         machine.setLastSentTarget(target)
     }
 
-    func showListening() {
+    func showListening(session: UInt64? = nil) {
+        clearContext()
+        speechSession = session
+        let id = UUID()
+        captureID = id
+        captureScreen? { [weak self] snapshot in
+            guard let self, self.captureID == id else { return }
+            self.state.context.snapshot = snapshot
+        }
         dismissWork?.cancel()
         windowInjectWork?.cancel()
         cancelActiveRefine()
@@ -609,6 +690,7 @@ final class VoiceHUDController {
     }
 
     func showRecognizing(engineHint: String = "HTTP ASR") {
+        setReleaseTail(false)
         dismissWork?.cancel()
         machine.beginTranscribing(engineHint: engineHint)
         syncStateAndPresent()
@@ -617,10 +699,13 @@ final class VoiceHUDController {
     func handleShortOrEmptyAudio() {
         dismissWork?.cancel()
         machine.handleShortOrEmptyAudio()
+        clearContext()
         syncStateAndPresent()
     }
 
-    func handleASRResult(text: String, engine: StandaloneASREngineKind, latencyMs: Int) {
+    func handleASRResult(text: String, engine: StandaloneASREngineKind, latencyMs: Int, session: UInt64? = nil) {
+        guard speechSession == session else { return }
+        speechSession = nil
         dismissWork?.cancel()
         cancelActiveRefine()
         let effect = machine.handleASRResult(
@@ -633,6 +718,8 @@ final class VoiceHUDController {
         execute(effect)
         if case .none = effect, case .draft = machine.phase {
             startAsyncRefineIfNeeded()
+        } else if case .none = effect {
+            clearContext()
         }
     }
 
@@ -651,12 +738,16 @@ final class VoiceHUDController {
             text: req.text,
             mode: req.mode,
             target: req.target,
+            screenHint: cfg.endpoint == ASRRefineConfig.defaultEndpoint ? state.context.hint : nil,
             config: cfg
         ) { [weak self] result in
             DispatchQueue.main.async { [weak self] in
                 guard let self else { return }
                 if self.machine.refineGeneration == req.generation {
                     self.activeRefineCancel = nil
+                    if case .draft = self.machine.phase {
+                        self.state.context.suggestion = result?.contextNeed
+                    }
                 }
                 let applied = self.machine.applyRefineResult(result, generation: req.generation)
                 if applied || self.machine.refineGeneration == req.generation {
@@ -666,7 +757,9 @@ final class VoiceHUDController {
         }
     }
 
-    func handleASRFailed(_ errorMessage: String) {
+    func handleASRFailed(_ errorMessage: String, session: UInt64? = nil) {
+        guard speechSession == session else { return }
+        speechSession = nil
         dismissWork?.cancel()
         let effect = machine.handleASRFailed(
             errorMessage: errorMessage,
@@ -674,6 +767,7 @@ final class VoiceHUDController {
         )
         syncStateAndPresent()
         if case .none = effect, case .toast = machine.phase {
+            clearContext()
             scheduleAutoDismiss(after: 3.5)
         } else {
             execute(effect)
@@ -717,6 +811,7 @@ final class VoiceHUDController {
     }
 
     func showError(_ message: String) {
+        clearContext()
         dismissWork?.cancel()
         machine.showToast(message, isError: true)
         syncStateAndPresent()
@@ -724,6 +819,8 @@ final class VoiceHUDController {
     }
 
     func hide() {
+        if let speechSession { onCancelRecording?(speechSession) }
+        clearContext()
         dismissWork?.cancel()
         dismissWork = nil
         cancelActiveRefine()
@@ -746,10 +843,10 @@ final class VoiceHUDController {
     private func handleRemoteKeyDown(_ key: RemoteKey) {
         switch key {
         case .left:
-            machine.switchTarget(delta: -1)
+            machine.switchTarget(delta: -1, visibleTargets: visibleTargetsProvider())
             syncStateAndPresent()
         case .right:
-            machine.switchTarget(delta: 1)
+            machine.switchTarget(delta: 1, visibleTargets: visibleTargetsProvider())
             syncStateAndPresent()
         case .up:
             machine.scroll(delta: -1)
@@ -844,6 +941,8 @@ final class VoiceHUDController {
         case .none:
             break
         case .injectWindow(let text):
+            clearContext()
+            let run = ExecutionRun(target: .window, finalInput: text, voice: machine.runInput)
             cancelActiveRefine()
             onDidSendToTarget?(.window)
             // 若用户曾点进 HUD 用键盘改字，先切回原前台窗口并短暂等待，再粘贴避免粘到 HUD 自身
@@ -856,15 +955,22 @@ final class VoiceHUDController {
                 targetApp.activate()
                 windowInjectWork?.cancel()
                 let work = DispatchWorkItem { [weak self] in
-                    self?.onInjectWindow?(text)
+                    self?.onInjectWindow?(run)
                 }
                 windowInjectWork = work
                 DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(80), execute: work)
             } else {
-                onInjectWindow?(text)
+                onInjectWindow?(run)
             }
             scheduleAutoDismiss(after: 1.2)
         case .sendToAgent(let target, let text):
+            // Only use a choice actually presented for this target. Immediate dictation has no review UI.
+            let choice = state.context
+            let snapshot = choice.target == target && choice.attached ? choice.snapshot : nil
+            let run = ExecutionRun(target: target, finalInput: text, voice: machine.runInput,
+                                   attachedContextApp: snapshot?.appName, contextNeed: choice.need)
+            let payload = snapshot?.payload(for: target, text: text) ?? text
+            clearContext()
             cancelActiveRefine()
             onDidSendToTarget?(target)
             let token = UUID()
@@ -873,7 +979,7 @@ final class VoiceHUDController {
                 restorePreviousFrontmostAppIfHUDWasKey()
                 panel?.orderOut(nil)
             }
-            onSendToAgent?(target, text, token)
+            onSendToAgent?(run, payload, token)
         case .copyReply(let text):
             TextInjector.copyToClipboard(text)
         case .openWeb(let target):
@@ -883,6 +989,8 @@ final class VoiceHUDController {
             activeSendToken = nil
             cancelHoldTimers()
         case .close:
+            if let speechSession { onCancelRecording?(speechSession) }
+            clearContext()
             cancelActiveRefine()
             activeSendToken = nil
             cancelHoldTimers()
@@ -898,6 +1006,7 @@ final class VoiceHUDController {
     }
 
     private func restorePreviousFrontmostAppIfHUDWasKey() {
+        guard presentUI else { return }
         let hudWasKey = panel?.isKeyWindow == true || NSApp.isActive
         if hudWasKey, let targetApp = previousFrontmostApp, !targetApp.isTerminated {
             targetApp.activate()
@@ -905,24 +1014,17 @@ final class VoiceHUDController {
     }
 
     private func updateDraftText(_ newText: String) {
-        let prevHeight = estimatedHeight()
         machine.updateDraftText(newText)
         if machine.hasManualEdit {
+            state.context.suggestion = nil
             cancelActiveRefine()
         }
+        updateContext()
         state.phase = machine.phase
         state.existingDraftText = machine.draftSegments.joined(separator: "\n")
         state.refineStatus = machine.refineStatus
         state.canToggleRefineOriginal = machine.canToggleRefineOriginal
-        let nextHeight = estimatedHeight()
-        if abs(nextHeight - prevHeight) >= 1, let p = panel {
-            let screen = NSScreen.main ?? NSScreen.screens.first
-            let visible = screen?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1280, height: 800)
-            let width: CGFloat = 540
-            let x = visible.midX - width / 2
-            let y = visible.minY + 48
-            p.setFrame(NSRect(x: x, y: y, width: width, height: nextHeight), display: true)
-        }
+        presentPanel()
     }
 
     private func activateDraftEditorFocus() {
@@ -936,11 +1038,13 @@ final class VoiceHUDController {
     }
 
     private func syncStateAndPresent() {
+        updateContext()
         state.phase = machine.phase
         state.partialText = machine.partialText
         state.existingDraftText = machine.draftSegments.joined(separator: "\n")
         state.refineStatus = machine.refineStatus
         state.canToggleRefineOriginal = machine.canToggleRefineOriginal
+        state.visibleTargets = visibleTargetsProvider()
         onPhaseChanged?(machine.phase, machine.partialText)
         let shouldCapture = machine.phase.isCapturingRemoteKeys
         if shouldCapture != lastCaptureActive {
@@ -958,6 +1062,7 @@ final class VoiceHUDController {
         if case .idle = machine.phase {
             restorePreviousFrontmostAppIfHUDWasKey()
             panel?.orderOut(nil)
+            requestedFrame = nil
             previousFrontmostApp = nil
         } else {
             presentPanel()
@@ -984,46 +1089,87 @@ final class VoiceHUDController {
         DispatchQueue.main.asyncAfter(deadline: .now() + seconds, execute: work)
     }
 
-    private func presentPanel() {
-        let p = ensurePanel()
-        let screen = NSScreen.main ?? NSScreen.screens.first
-        let visible = screen?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1280, height: 800)
-        let width: CGFloat = 540
-        let height: CGFloat = estimatedHeight()
-        let x = visible.midX - width / 2
-        let y = visible.minY + 48
-        p.setFrame(NSRect(x: x, y: y, width: width, height: height), display: true)
-        p.orderFrontRegardless()
+    /// HUD 面板宽度：保证 5 个目标胶囊 + ASR 徽标单行排布。
+    static let panelWidth: CGFloat = 600
+
+    // 内外边距 40 + 上下栏 52 + 间距 30 + 分隔线 1 + 编辑区内边距 8。
+    static let chromeHeight: CGFloat = 131
+    static let editorFont = NSFont.systemFont(ofSize: 18, weight: .medium)
+    static let editorInset = NSSize(width: 2, height: 4)
+
+    /// 与 NSTextView 同宽、同字体和行片段边距，计入末尾回车产生的空行。
+    static func contentHeight(_ text: String, visibleHeight: CGFloat) -> CGFloat {
+        let limit = max(54, min(380, floor(visibleHeight * 0.55) - chromeHeight))
+        let storage = NSTextStorage(string: text, attributes: [.font: editorFont])
+        let layout = NSLayoutManager()
+        let container = NSTextContainer(size: NSSize(width: panelWidth - 2 * (6 + 18 + 4 + editorInset.width),
+                                                     height: .greatestFiniteMagnitude))
+        layout.addTextContainer(container)
+        storage.addLayoutManager(layout)
+        layout.ensureLayout(for: container)
+        let bottom = max(layout.usedRect(for: container).maxY, layout.extraLineFragmentRect.maxY)
+        return min(limit, max(54, ceil(bottom + 2 * editorInset.height)))
     }
 
-    private func estimatedHeight() -> CGFloat {
-        switch state.phase {
-        case .idle:
-            return 84
-        case .listening, .transcribing:
-            let hasLiveText = !state.partialText.isEmpty || !state.existingDraftText.isEmpty
-            if !hasLiveText { return 92 }
-            let combined = [state.existingDraftText, state.partialText].filter { !$0.isEmpty }.joined(separator: "\n")
-            let estLines = max(2, min(6, combined.components(separatedBy: .newlines).count + combined.count / 24))
-            return 104 + CGFloat(estLines) * 24
-        case .toast:
-            return 92
-        case .draft(let segs, _, _, _, _, let notice):
-            let joined = segs.joined(separator: "\n")
-            let estLines = max(2, min(8, joined.components(separatedBy: .newlines).count + joined.count / 26))
-            return 134 + CGFloat(estLines) * 24 + (notice != nil ? 24 : 0)
-        case .sending:
-            return 154
-        case .reply(_, let text, _, _):
-            let lines = max(4, min(14, VoiceLoopMachine.replyLines(for: text).count))
-            return 126 + CGFloat(lines) * 22
+    private func presentPanel() {
+        let p = ensurePanel()
+        // 同一轮输入期间焦点可能切到另一块屏幕，保持原锚点，拔屏后重新选屏。
+        let current = requestedFrame.flatMap { frame in
+            NSScreen.screens.first { $0.frame.contains(CGPoint(x: frame.midX, y: frame.midY)) }
         }
+        let visible = (current ?? NSScreen.main ?? NSScreen.screens.first)?.visibleFrame
+            ?? NSRect(x: 0, y: 0, width: 1280, height: 800)
+        let height: CGFloat
+        let composing: Bool
+        switch state.phase {
+        case .idle: return
+        case .listening, .transcribing, .draft:
+            composing = true
+            // 两版共用较高的一版，Menu 只切正文；实时预览回修时不反复缩放。
+            let text = machine.rawDraftText ?? state.liveText
+            let raw = Self.contentHeight(text, visibleHeight: visible.height)
+            let refined = machine.refinedDraftText.map { Self.contentHeight($0, visibleHeight: visible.height) } ?? 0
+            let measured = Self.chromeHeight + max(raw, refined)
+            switch state.phase {
+            case .listening where !state.partialText.isEmpty, .transcribing:
+                height = max(measured, requestedFrame?.height ?? 0)
+            default: height = measured
+            }
+        case .toast:
+            composing = false
+            height = 92
+        case .sending:
+            composing = false
+            height = 154
+        case .reply(_, let text, _, _):
+            composing = false
+            height = 126 + CGFloat(max(4, min(14, VoiceLoopMachine.replyLines(for: text).count))) * 22
+        }
+        let frame = NSRect(x: floor(visible.midX - Self.panelWidth / 2), y: visible.minY + 48,
+                           width: Self.panelWidth, height: height)
+        // 动画中 p.frame 是中间值，只和上一次目标比较，避免重复启动。
+        if frame != requestedFrame {
+            let animate = composing && p.isVisible && requestedFrame?.origin == frame.origin
+                && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+            requestedFrame = frame
+            frameUpdateCount += 1
+            if animate {
+                NSAnimationContext.runAnimationGroup { context in
+                    context.duration = 0.12
+                    context.timingFunction = CAMediaTimingFunction(name: .easeOut)
+                    p.animator().setFrame(frame, display: true)
+                }
+            } else {
+                p.setFrame(frame, display: true)
+            }
+        }
+        if presentUI && !p.isVisible { p.orderFrontRegardless() }
     }
 
     private func ensurePanel() -> VoiceHUDPanel {
         if let panel { return panel }
         let p = VoiceHUDPanel(
-            contentRect: NSRect(x: 0, y: 0, width: 540, height: 180),
+            contentRect: NSRect(x: 0, y: 0, width: VoiceHUDController.panelWidth, height: 180),
             styleMask: [.borderless, .nonactivatingPanel],
             backing: .buffered,
             defer: false
@@ -1035,7 +1181,8 @@ final class VoiceHUDController {
         p.hasShadow = true
         p.hidesOnDeactivate = false
         p.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle]
-        p.contentView = NSHostingView(rootView: VoiceHUDView(
+        p.animationBehavior = .none
+        let host = NSHostingView(rootView: VoiceHUDView(
             state: state,
             onSelectTarget: { [weak self] target in
                 self?.machine.selectTarget(target)
@@ -1072,6 +1219,9 @@ final class VoiceHUDController {
                 self?.hide()
             }
         ))
+        // 不让 SwiftUI 的 intrinsic/minSize 在状态切换时反向调整 NSPanel。
+        host.sizingOptions = []
+        p.contentView = host
         panel = p
         return p
     }
@@ -1080,6 +1230,8 @@ final class VoiceHUDController {
 // MARK: - SwiftUI 浮层视图（大字高对比）
 
 private struct VoiceHUDView: View {
+    /// 发送主色：深蓝底白字（对比度 ≈ 5:1）。
+    private static let sendColor = Color(red: 0.05, green: 0.40, blue: 0.85)
     @ObservedObject var state: VoiceHUDState
     let onSelectTarget: (VoiceTarget) -> Void
     let onDraftChange: (String) -> Void
@@ -1096,128 +1248,8 @@ private struct VoiceHUDView: View {
             case .idle:
                 EmptyView()
 
-            case .listening(let target, let hasDraft):
-                let titleLabel = target.displayName
-                let accent = targetColor(target)
-                VStack(alignment: .leading, spacing: 10) {
-                    HStack(spacing: 14) {
-                        Circle()
-                            .fill(accent)
-                            .frame(width: 12, height: 12)
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(hasDraft ? "继续说话追加 · \(titleLabel)" : "正在聆听 · \(titleLabel)")
-                                .font(.system(size: 15, weight: .semibold))
-                            Text(String(format: "%.1fs · 松开语音键完成", state.elapsedSeconds))
-                                .font(.caption.monospacedDigit())
-                                .foregroundStyle(.secondary)
-                        }
-                        Spacer()
-                        HStack(spacing: 3) {
-                            ForEach(Array(state.levelBars.enumerated()), id: \.offset) { _, level in
-                                RoundedRectangle(cornerRadius: 2)
-                                    .fill(accent)
-                                    .frame(width: 4, height: max(6, CGFloat(level) * 32))
-                            }
-                        }
-                        .frame(height: 32)
-                    }
-
-                    if !state.existingDraftText.isEmpty || !state.partialText.isEmpty {
-                        liveTranscriptPreview(showBreathingCursor: true, accentColor: accent)
-                    }
-                }
-
-            case .transcribing(let target, let engineHint, _):
-                let accent = targetColor(target)
-                VStack(alignment: .leading, spacing: 10) {
-                    HStack(spacing: 12) {
-                        ProgressView().controlSize(.small)
-                        Text("⚡ 定稿中… (\(engineHint))")
-                            .font(.system(size: 15, weight: .medium))
-                        Spacer()
-                        targetBadge(target)
-                    }
-
-                    if !state.existingDraftText.isEmpty || !state.partialText.isEmpty {
-                        liveTranscriptPreview(showBreathingCursor: false, accentColor: accent)
-                    }
-                }
-
-            case .draft(let segments, let target, let engine, let latencyMs, let scrollIndex, let notice):
-                let draftText = segments.joined(separator: "\n")
-                VStack(alignment: .leading, spacing: 10) {
-                    // 顶部大字胶囊切换栏
-                    HStack(spacing: 8) {
-                        ForEach(VoiceTarget.allCases, id: \.self) { item in
-                            let selected = item == target
-                            Button { onSelectTarget(item) } label: {
-                                Text(item.displayName)
-                                    .font(.system(size: 13, weight: selected ? .bold : .medium))
-                                    .padding(.horizontal, 12)
-                                    .padding(.vertical, 5)
-                                    .background(
-                                        Capsule().fill(selected ? targetColor(item) : Color.primary.opacity(0.08))
-                                    )
-                                    .foregroundStyle(selected ? Color.white : Color.primary)
-                            }
-                            .buttonStyle(.plain)
-                        }
-                        Spacer()
-                        refineStatusView
-                        if let engine, let latencyMs {
-                            Text("\(engine.rawValue) \(latencyMs)ms")
-                                .font(.caption2)
-                                .foregroundStyle(.secondary)
-                        }
-                    }
-
-                    if let notice {
-                        Text(notice)
-                            .font(.caption.weight(.medium))
-                            .foregroundStyle(.orange)
-                    }
-
-                    // 中部大字可编辑草稿区（点击激活面板为 Key Window，随时键盘精修）
-                    ZStack(alignment: .topLeading) {
-                        if draftText.isEmpty {
-                            Text("输入或继续说话…")
-                                .font(.system(size: 18, weight: .medium))
-                                .foregroundStyle(.tertiary)
-                                .padding(.horizontal, 6)
-                                .padding(.vertical, 6)
-                                .allowsHitTesting(false)
-                        }
-                        DraftTextEditor(
-                            text: draftText,
-                            scrollIndex: scrollIndex,
-                            accentColor: NSColor(targetColor(target)),
-                            onTextChange: onDraftChange,
-                            onRequestFocus: onRequestEditorFocus,
-                            onSend: onSend,
-                            onCancel: onClose
-                        )
-                        .frame(minHeight: 54, maxHeight: 190)
-                    }
-                    .padding(.horizontal, 4)
-                    .padding(.vertical, 4)
-                    .background(
-                        RoundedRectangle(cornerRadius: 10, style: .continuous)
-                            .fill(Color.primary.opacity(0.045))
-                    )
-
-                    Divider().opacity(0.4)
-
-                    // 底部遥控器 + 键盘提示条
-                    HStack {
-                        Text("点击文字可键盘编辑 · Enter / OK 发送 · 语音追加 · ◀▶ 切目标")
-                            .font(.system(size: 12, weight: .medium))
-                            .foregroundStyle(.secondary)
-                        Spacer()
-                        Button("发送", action: onSend)
-                            .controlSize(.small)
-                            .buttonStyle(.borderedProminent)
-                    }
-                }
+            case .listening(let target, _), .transcribing(let target, _, _), .draft(_, let target, _, _, _, _):
+                composer(target: target)
 
             case .sending(let target, let sentText, let elapsed):
                 let sendingLabel = target.displayName
@@ -1326,48 +1358,168 @@ private struct VoiceHUDView: View {
         .padding(6)
     }
 
-    @ViewBuilder
-    private func liveTranscriptPreview(showBreathingCursor: Bool, accentColor: Color) -> some View {
-        ScrollViewReader { proxy in
-            ScrollView {
-                VStack(alignment: .leading, spacing: 6) {
-                    if !state.existingDraftText.isEmpty {
-                        Text(state.existingDraftText)
-                            .font(.system(size: 17, weight: .medium))
-                            .foregroundStyle(.primary.opacity(0.75))
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                    }
-                    if !state.partialText.isEmpty {
-                        HStack(alignment: .firstTextBaseline, spacing: 2) {
-                            Text(state.partialText)
-                                .font(.system(size: 18, weight: .semibold))
-                                .foregroundStyle(.primary)
-                            if showBreathingCursor {
-                                BreathingCursorView(color: accentColor)
-                            }
-                        }
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                    }
-                    Color.clear
-                        .frame(height: 1)
-                        .id("live-bottom")
-                }
-            }
-            .frame(maxHeight: 150)
-            .onChange(of: state.partialText) { _, _ in
-                withAnimation(.easeOut(duration: 0.12)) {
-                    proxy.scrollTo("live-bottom", anchor: .bottom)
-                }
-            }
+    // 单一视图身份：识别定稿只解除只读，不拆掉再创建 NSTextView。
+    private func composer(target: VoiceTarget) -> some View {
+        let draftText = state.liveText
+        var liveStatus: String?
+        var engine: StandaloneASREngineKind?
+        var latencyMs: Int?
+        var scrollIndex = 0
+        var notice: String?
+        switch state.phase {
+        case .listening(_, let hasDraft):
+            liveStatus = state.finishing ? "收尾中…" : (hasDraft ? "继续说话追加" : "正在聆听")
+        case .transcribing(_, let hint, _):
+            liveStatus = "识别中… (\(hint))"
+        case .draft(_, _, let source, let latency, let index, let message):
+            (engine, latencyMs, scrollIndex, notice) = (source, latency, index, message)
+        default: break
         }
+        let editing = liveStatus == nil
+        return VStack(alignment: .leading, spacing: 10) {
+            // 顶部目标栏：严格单行等高胶囊 + 右侧 ASR 小徽标
+            HStack(spacing: 7) {
+                ForEach(state.visibleTargets, id: \.self) { item in
+                    targetChip(item, selected: item == target)
+                }
+                Spacer(minLength: 12)
+                if case .listening = state.phase {
+                    HStack(spacing: 3) {
+                        ForEach(Array(state.levelBars.enumerated()), id: \.offset) { _, level in
+                            Capsule().fill(targetColor(target)).frame(width: 4, height: max(4, CGFloat(level) * 24))
+                        }
+                    }
+                } else if let engine, let latencyMs {
+                    Text("\(engine.rawValue) \(latencyMs)ms")
+                        .font(.system(size: 10, weight: .medium).monospacedDigit())
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
+                        .foregroundStyle(.secondary)
+                        .padding(.horizontal, 8)
+                        .frame(height: 20)
+                        .background(Capsule().fill(Color.primary.opacity(0.07)))
+                }
+            }
+            .frame(height: 26)
+            .disabled(!editing)
+
+            // 中部大字可编辑草稿区（点击激活面板为 Key Window，随时键盘精修）
+            ZStack(alignment: .topLeading) {
+                if draftText.isEmpty {
+                    Text(editing ? "输入或继续说话…" : "等待语音转写…")
+                        .font(.system(size: 18, weight: .medium))
+                        .foregroundStyle(.tertiary)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 6)
+                        .allowsHitTesting(false)
+                }
+                DraftTextEditor(
+                    text: draftText,
+                    editable: editing,
+                    scrollIndex: scrollIndex,
+                    accentColor: NSColor(targetColor(target)),
+                    onTextChange: onDraftChange,
+                    onRequestFocus: onRequestEditorFocus,
+                    onSend: onSend,
+                    onCancel: onClose
+                )
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            }
+            .padding(.horizontal, 4)
+            .padding(.vertical, 4)
+            .background(
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .fill(Color.primary.opacity(0.045))
+            )
+
+            Divider().frame(height: 1).opacity(0.4)
+
+            // 底部遥控器 + 键盘提示条
+            let canSend = editing && !draftText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            HStack {
+                if editing && target != .window {
+                    Button { state.context.toggle() } label: {
+                        Text(state.context.chipText)
+                            .font(.system(size: 12, weight: .medium))
+                            .lineLimit(1).truncationMode(.tail)
+                            .padding(.horizontal, 10).frame(height: 26)
+                            .background(Capsule().fill(state.context.attached
+                                ? Color.accentColor.opacity(0.18) : Color.primary.opacity(0.08)))
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(!state.context.available)
+                    .help(contextHelp)
+                }
+                if let liveStatus {
+                    Text(liveStatus).font(.system(size: 13, weight: .semibold))
+                    if case .listening = state.phase {
+                        Text(state.finishing ? "重按语音键续录 · 返回 / Esc 取消" :
+                             String(format: "%.1fs · 松开语音键完成", state.elapsedSeconds))
+                            .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                    }
+                } else if let notice {
+                    Text(notice).font(.caption.weight(.medium)).foregroundStyle(.orange)
+                } else {
+                    Text("Enter / OK 发送 · 语音追加 · ◀▶ 切目标")
+                        .font(.system(size: 12, weight: .medium)).foregroundStyle(.secondary)
+                }
+                Spacer(minLength: 8)
+                if editing { refineStatusView.fixedSize(horizontal: true, vertical: false) }
+                // 自绘胶囊：非激活浮层下系统 borderedProminent 会退化成浅底白字
+                Button(action: onSend) {
+                    Text("发送")
+                        .font(.system(size: 12, weight: .semibold))
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
+                        .padding(.horizontal, 16)
+                        .frame(height: 26)
+                        .background(Capsule().fill(canSend ? Self.sendColor : Color.primary.opacity(0.10)))
+                        .foregroundStyle(canSend ? Color.white : Color.primary.opacity(0.55))
+                }
+                .buttonStyle(.plain)
+                .disabled(!canSend)
+            }
+            .lineLimit(1)
+            .frame(height: 26)
+        }
+        .transaction { $0.animation = nil }
+    }
+
+    private var contextHelp: String {
+        let choice = state.context
+        guard let snapshot = choice.snapshot else { return "未获取到可用的窗口文本" }
+        let hint = choice.need == .image ? "仅附文本，不发送截图。" : ""
+        if choice.attached { return hint + "点击移除来自“\(snapshot.appName)”的窗口文本" }
+        if choice.locked { return "办公或来源不明的窗口。确认可分享后，点击附带“\(snapshot.appName)”的窗口文本。" }
+        return hint + "点击附带来自“\(snapshot.appName)”的窗口文本"
     }
 
     private func targetColor(_ target: VoiceTarget) -> Color {
         switch target {
-        case .desktopAgent:  return .orange
-        case .customWebhook: return .purple
+        case .friday:        return .blue
+        case .twin:          return .purple
+        case .desktopAgent:  return Color(red: 0.80, green: 0.40, blue: 0.0) // 深橙，保证白字对比
+        case .customWebhook: return .indigo
         case .window:        return .green
         }
+    }
+
+    /// 顶部目标栏单行胶囊（26pt 等高，绝不折行）。
+    private func targetChip(_ item: VoiceTarget, selected: Bool) -> some View {
+        Button { onSelectTarget(item) } label: {
+            Text(item.chipName)
+                .font(.system(size: 13, weight: selected ? .semibold : .medium))
+                .lineLimit(1)
+                .fixedSize(horizontal: true, vertical: false)
+                .padding(.horizontal, 12)
+                .frame(height: 26)
+                .background(
+                    Capsule().fill(selected ? targetColor(item) : Color.primary.opacity(0.09))
+                )
+                .foregroundStyle(selected ? Color.white : Color.primary)
+        }
+        .buttonStyle(.plain)
+        .frame(height: 26)
     }
 
     private func targetBadge(_ target: VoiceTarget) -> some View {
@@ -1416,20 +1568,6 @@ private struct VoiceHUDView: View {
     }
 }
 
-private struct BreathingCursorView: View {
-    let color: Color
-    @State private var visible = true
-
-    var body: some View {
-        RoundedRectangle(cornerRadius: 1.5)
-            .fill(color)
-            .frame(width: 3, height: 18)
-            .opacity(visible ? 0.95 : 0.2)
-            .animation(.easeInOut(duration: 0.55).repeatForever(autoreverses: true), value: visible)
-            .onAppear { visible = false }
-    }
-}
-
 /// 草稿区底层 AppKit 文本视图：支持首次点击即激活 HUD 为 Key Window、Enter/⌘Enter 发送、
 /// Shift+Enter 换行、Esc 取消，以及中文输入法组合态保护。
 private final class DraftNSTextView: NSTextView {
@@ -1440,6 +1578,7 @@ private final class DraftNSTextView: NSTextView {
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 
     override func mouseDown(with event: NSEvent) {
+        guard isEditable else { return }
         onRequestFocus?()
         window?.makeFirstResponder(self)
         super.mouseDown(with: event)
@@ -1487,6 +1626,7 @@ private final class DraftNSTextView: NSTextView {
 
 private struct DraftTextEditor: NSViewRepresentable {
     let text: String
+    let editable: Bool
     let scrollIndex: Int
     let accentColor: NSColor
     let onTextChange: (String) -> Void
@@ -1501,6 +1641,7 @@ private struct DraftTextEditor: NSViewRepresentable {
     func makeNSView(context: Context) -> NSScrollView {
         let scrollView = NSScrollView()
         scrollView.drawsBackground = false
+        scrollView.scrollerStyle = .overlay
         scrollView.hasVerticalScroller = true
         scrollView.hasHorizontalScroller = false
         scrollView.autohidesScrollers = true
@@ -1512,16 +1653,16 @@ private struct DraftTextEditor: NSViewRepresentable {
         textView.importsGraphics = false
         textView.usesFindBar = false
         textView.allowsUndo = true
-        textView.isEditable = true
-        textView.isSelectable = true
+        textView.isSelectable = editable
+        textView.isEditable = editable
         textView.isAutomaticQuoteSubstitutionEnabled = false
         textView.isAutomaticDashSubstitutionEnabled = false
         textView.isAutomaticTextReplacementEnabled = false
         textView.isAutomaticSpellingCorrectionEnabled = false
-        textView.font = .systemFont(ofSize: 18, weight: .medium)
+        textView.font = VoiceHUDController.editorFont
         textView.textColor = .labelColor
         textView.insertionPointColor = accentColor
-        textView.textContainerInset = NSSize(width: 2, height: 4)
+        textView.textContainerInset = VoiceHUDController.editorInset
         textView.isVerticallyResizable = true
         textView.isHorizontallyResizable = false
         textView.autoresizingMask = [.width]
@@ -1541,6 +1682,10 @@ private struct DraftTextEditor: NSViewRepresentable {
     func updateNSView(_ scrollView: NSScrollView, context: Context) {
         guard let textView = context.coordinator.textView else { return }
         context.coordinator.parent = self
+        if textView.isEditable != editable {
+            textView.isEditable = editable
+            textView.isSelectable = editable
+        }
         textView.onRequestFocus = onRequestFocus
         textView.onSend = onSend
         textView.onCancel = onCancel
@@ -1551,12 +1696,12 @@ private struct DraftTextEditor: NSViewRepresentable {
             context.coordinator.isProgrammaticUpdate = true
             textView.string = text
             let end = (text as NSString).length
-            textView.setSelectedRange(NSRange(location: end, length: 0))
+            if editable { textView.setSelectedRange(NSRange(location: end, length: 0)) }
             textView.scrollRangeToVisible(NSRange(location: end, length: 0))
             context.coordinator.isProgrammaticUpdate = false
         }
 
-        if context.coordinator.lastScrollIndex != scrollIndex {
+        if editable && context.coordinator.lastScrollIndex != scrollIndex {
             context.coordinator.lastScrollIndex = scrollIndex
             let lines = text.components(separatedBy: .newlines)
             if !lines.isEmpty {

@@ -79,6 +79,8 @@ python3 scripts/test_cua_mcp.py
 
 ### 2. Configure Endpoints & Tokens
 
+`settings.voiceReleaseTailMs` keeps the remote standalone ASR stream open for late Bluetooth frames after release (default `1500` ms, clamped to `0…3000`; `0` stops immediately). Changes apply on the next release. Press again to continue, or Back / Esc to discard. This cannot recover audio the remote never transmitted.
+
 Copy `config.example.json` to `~/Library/Application Support/OpenXiaomiRemote/config.json` and store your API tokens in `0600` files under `~/.config/open-xiaomi-remote/`:
 
 ```bash

@@ -3,8 +3,8 @@ import Foundation
 // MARK: - 异步 ASR 文本润色客户端（Fail-Open，绝不阻塞主草稿流）
 
 struct ASRRefineConfig: Sendable, Equatable {
-    static let defaultEndpoint = "https://api.example.com/api/asr/refine"
-    static let defaultTokenPath = NSHomeDirectory() + "/.config/open-xiaomi-remote/asr-refine.token"
+    static let defaultEndpoint = ""
+    static let defaultTokenPath = "~/.config/open-xiaomi-remote/asr-refine.token"
     static let defaultTimeoutSeconds: TimeInterval = 3.5
 
     var enabled: Bool = true
@@ -35,6 +35,8 @@ struct ASRRefineResult: Equatable, Sendable {
     let model: String?
     let latencyMs: Int?
     let fallbackReason: String?
+    var contextNeed: ScreenContext.Need? = nil
+    var contextReason: String? = nil
 
     var providerDisplayLabel: String? {
         guard let p = provider?.trimmingCharacters(in: .whitespacesAndNewlines), !p.isEmpty else {
@@ -97,7 +99,9 @@ final class ASRRefiner: @unchecked Sendable {
             provider: provider,
             model: model,
             latencyMs: latencyMs,
-            fallbackReason: fallbackReason
+            fallbackReason: fallbackReason,
+            contextNeed: (obj["context_need"] as? String).flatMap(ScreenContext.Need.init(rawValue:)),
+            contextReason: obj["context_reason"] as? String
         )
     }
 
@@ -107,6 +111,7 @@ final class ASRRefiner: @unchecked Sendable {
         text: String,
         mode: String,
         target: String,
+        screenHint: [String: String]? = nil,
         config: ASRRefineConfig,
         completion: @escaping @Sendable (ASRRefineResult?) -> Void
     ) -> CancelHandler {
@@ -119,11 +124,12 @@ final class ASRRefiner: @unchecked Sendable {
             return {}
         }
 
-        let payload: [String: Any] = [
+        var payload: [String: Any] = [
             "text": trimmed,
             "mode": mode,
             "target": target,
         ]
+        if let screenHint { payload["screen_hint"] = screenHint }
         guard let bodyData = try? JSONSerialization.data(withJSONObject: payload, options: []) else {
             completion(nil)
             return {}

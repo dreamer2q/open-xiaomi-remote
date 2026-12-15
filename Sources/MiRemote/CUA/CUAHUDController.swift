@@ -41,6 +41,7 @@ final class CUAHUDController {
 
     var onCancelRequested: (() -> Void)?
     var onCaptureChanged: (() -> Void)?
+    var onOpenHistory: (() -> Void)?
 
     init(
         presentUI: Bool = true,
@@ -324,6 +325,11 @@ final class CUAHUDController {
             onCopy: { [weak self] in
                 self?.copyCurrentReportResult()
             },
+            onOpenHistory: { [weak self] in
+                let openHistory = self?.onOpenHistory
+                self?.hide()
+                openHistory?()
+            },
             onClose: { [weak self] in
                 self?.hide()
             }
@@ -339,6 +345,7 @@ private struct CUAHUDCapsuleView: View {
     let onApprove: () -> Void
     let onReject: () -> Void
     let onCopy: () -> Void
+    let onOpenHistory: () -> Void
     let onClose: () -> Void
 
     var body: some View {
@@ -514,6 +521,11 @@ private struct CUAHUDCapsuleView: View {
                         .foregroundStyle(.white.opacity(0.92))
                 }
                 .buttonStyle(.plain)
+
+                Button("历史目录", action: onOpenHistory)
+                    .font(.system(size: 11.5, weight: .medium))
+                    .foregroundStyle(.white.opacity(0.9))
+                    .buttonStyle(.plain)
 
                 Button(action: onClose) {
                     Text("关闭")

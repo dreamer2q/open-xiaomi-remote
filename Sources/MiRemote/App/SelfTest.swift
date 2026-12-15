@@ -87,7 +87,195 @@ enum SelfTest {
         }
     }
 
+    private static func testReleaseTail() {
+        func delay(_ extra: String) -> Int? {
+            let data = Data((#"{"holdMs":350,"doubleMs":250"# + extra + "}").utf8)
+            return (try? JSONDecoder().decode(MappingConfig.Settings.self, from: data))?.releaseTailMs
+        }
+        expect(delay("") == 1500 && delay(#", "voiceReleaseTailMs":-10"#) == 0
+               && delay(#", "voiceReleaseTailMs":5000"#) == 3000, "收尾：缺省 1500，负数归零，上限 3000")
+        let sink = StandaloneSpeechSink(minDurationSeconds: 0, partialPollInterval: 0)
+        let app = VoiceBridgeApp(outputName: nil, wavPath: nil, gainDB: 0, verbose: false,
+                                 switchInput: true, doubao: false, standaloneSink: sink)
+        let bridge = ATVVBridge(delegate: app, offline: true)
+        let done = DispatchSemaphore(value: 0)
+        let sizes = OSAllocatedUnfairLock(initialState: [Int]())
+        sink.onCompletedPCM = { pcm, _, _, _, _ in
+            sizes.withLock { $0.append(pcm.count) }
+            done.signal()
+        }
+        let start: [UInt8] = [0x04, 3, 2, 1]
+        var settings = MappingConfig.Settings()
+        settings.voiceReleaseTailMs = 60
+        bridge.configureReleaseTail(settings)
+        bridge.replayForTest(control: start, frames: 1)
+        let release = DispatchTime.now()
+        bridge.replayForTest(control: [0])
+        bridge.replayForTest(control: [0], frames: 1)
+        expect(sink.activeSession != nil && sizes.withLock { $0.isEmpty }, "收尾：松键后仍接收尾帧，重复结束信号不提前提交")
+        let finished = done.wait(timeout: .now() + .seconds(1)) == .success
+        let elapsed = (DispatchTime.now().uptimeNanoseconds - release.uptimeNanoseconds) / 1_000_000
+        expect(finished && elapsed >= 60 && sink.activeSession == nil && sizes.withLock { $0 == [960] },
+               "收尾：到期仅交付一次，含松键前后两帧 960 字节", "\(elapsed) ms")
+
+        bridge.replayForTest(control: start, frames: 1)
+        let original = sink.activeSession
+        bridge.replayForTest(control: [0])
+        bridge.replayForTest(control: [8])
+        bridge.replayForTest(control: [4, 3, 2, 2], frames: 1)
+        expect(done.wait(timeout: .now() + .milliseconds(95)) == .timedOut && original != nil
+               && sink.activeSession == original, "收尾：重按续录保留原会话，旧定时器不误停")
+        settings.voiceReleaseTailMs = 0
+        bridge.configureReleaseTail(settings)
+        bridge.replayForTest(control: [0])
+        expect(done.wait(timeout: .now()) == .success && sizes.withLock { $0 == [960, 960] }
+               && sink.activeSession == nil, "收尾：热改 0 后松键同步提交，续录不丢前段")
+
+        settings.voiceReleaseTailMs = 80
+        bridge.configureReleaseTail(settings)
+        MainActor.assumeIsolated {
+            let hud = VoiceHUDController(presentUI: false)
+            hud.onCancelRecording = { bridge.cancelRemoteRecording(session: $0) }
+            for action in ["Esc", "返回", "关闭"] {
+                bridge.replayForTest(control: start, frames: 1)
+                hud.showListening(session: sink.activeSession)
+                bridge.replayForTest(control: [0])
+                hud.setReleaseTail(true)
+                if action == "返回" { hud.handleRemoteKey(ButtonEvent(key: .back, isDown: true, timeNs: 0)) }
+                else if action == "Esc" { hud.cancelTail() }
+                else { hud.hide() }
+                bridge.replayForTest()
+                expect(!hud.state.finishing && hud.state.phase == .idle && sink.activeSession == nil,
+                       "收尾：\(action) 取消并清空草稿及录音")
+            }
+        }
+        bridge.replayForTest(control: start, frames: 1)
+        if let original { bridge.cancelRemoteRecording(session: original) }
+        bridge.replayForTest()
+        expect(done.wait(timeout: .now() + .milliseconds(110)) == .timedOut && sink.activeSession != nil
+               && sizes.withLock { $0.count == 2 }, "收尾：取消不送识别，旧取消与旧定时器不影响新会话")
+        if let id = sink.activeSession { bridge.cancelRemoteRecording(session: id) }
+        bridge.replayForTest()
+    }
+
     static func run() -> Int32 {
+        testReleaseTail()
+        do {
+            let response = ASRRefiner.parseResponse(data: Data(#"{"ok":true,"text":"测试","context_need":"image","context_reason":"界面"}"#.utf8), statusCode: 200)
+            expect(response?.contextNeed == .image && response?.contextReason == "界面", "L1：解析润色服务的意图和原因")
+            let intent = ScreenContextChoice.intent
+            expect(intent("总结这个网页", nil) == .text && intent("列个清单", nil) == .none
+                   && intent("看当前窗口", ScreenContext.Need.none) == .text && intent("别带上下文，看这个按钮", .image) == .none
+                   && intent("界面", ScreenContext.Need.none) == .none, "L1：显式口令优先，服务缺字段时本地兜底")
+            let office = ScreenContext(appName: "浏览器", bundleId: "test", windowTitle: "办公页",
+                                       url: "https://confidential.internal.example.com/path?token=fixture-url", selectedText: "测试摘录")
+            var choice = ScreenContextChoice(snapshot: office)
+            choice.suggestion = .image
+            choice.update(target: .friday, text: "带上下文")
+            expect(choice.locked && !choice.attached && choice.hint == nil, "L1：办公网页不自动发往 Friday，也不发送标题提示")
+            choice.toggle()
+            expect(choice.attached && choice.hint == nil, "L1：仅手动允许当前目标携带办公文本")
+            choice.update(target: .twin, text: "界面")
+            expect(!choice.attached && choice.locked, "L1：切换个人目标后不复用同意")
+            choice.update(target: .desktopAgent, text: "界面")
+            expect(choice.attached && choice.hint == nil, "L1：桌面助手按意图附文本，不发送办公提示")
+            choice.toggle()
+            choice.update(target: .desktopAgent, text: "看当前窗口")
+            expect(!choice.attached, "L1：后到的意图不覆盖手动选择")
+            let publicPage = ScreenContext(appName: "浏览器", bundleId: "test", windowTitle: "教程",
+                url: "https://example.org/docs?token=fixture-url#frag", selectedText: "Bearer fixture-secret\nsk-fixture-key\ntoken=fixture-value\n" + String(repeating: "字", count: 1800), focusedSnippet: "不应附带")
+            let input = String(repeating: "正文", count: 1000)
+            let payload = publicPage.payload(for: .friday, text: input)
+            expect(payload.hasPrefix(input + "\n\n[当前屏幕上下文]") && payload.count <= input.count + 1502
+                   && publicPage.selectedText?.count == 1200 && !payload.contains("fixture") && !payload.contains("不应附带")
+                   && publicPage.url == "https://example.org/docs" && publicPage.payload(for: .window, text: input) == input,
+                   "L1：脱敏、截断、选区优先，保留完整语音，当前窗口不注入")
+            MainActor.assumeIsolated {
+                let hud = VoiceHUDController(presentUI: false)
+                hud.captureScreen = { deliver in deliver(office) }
+                hud.defaultTargetProvider = { .friday }
+                hud.refineConfigProvider = { ASRRefineConfig(enabled: false) }
+                var sent: (ExecutionRun, String)?
+                hud.onSendToAgent = { run, text, _ in sent = (run, text) }
+                hud.showListening()
+                hud.handleASRResult(text: "总结这个网页", engine: .httpASR, latencyMs: 10)
+                expect(hud.state.context.locked && !hud.state.context.attached, "L1：草稿显式锁定办公来源")
+                hud.state.context.toggle()
+                hud.handleRemoteKey(ButtonEvent(key: .ok, isDown: true, timeNs: 0))
+                hud.handleRemoteKey(ButtonEvent(key: .ok, isDown: false, timeNs: 0))
+                expect(sent?.0.attachedContextApp == "浏览器" && sent?.0.finalInput == "总结这个网页"
+                       && sent?.1.contains("测试摘录") == true && hud.state.context.snapshot == nil,
+                       "L1：历史输入不含屏幕块，发送后清空快照")
+                hud.hide()
+                var delayed: (@MainActor (ScreenContext?) -> Void)?
+                hud.captureScreen = { delayed = $0 }
+                hud.showListening(session: 1)
+                hud.showListening(session: 3)
+                delayed?(publicPage)
+                hud.handleASRResult(text: "看当前窗口", engine: .httpASR, latencyMs: 20, session: 1)
+                expect(hud.speechSession == 3 && hud.state.context.snapshot == publicPage && !hud.state.context.attached,
+                       "L1：过期识别不复用新会话快照")
+                hud.hide(); delayed?(office)
+                expect(hud.state.context.snapshot == nil, "L1：取消后丢弃迟到快照")
+            }
+        }
+        do {
+            let directory = FileManager.default.temporaryDirectory.appendingPathComponent("miremote-history-\(UUID())")
+            defer { try? FileManager.default.removeItem(at: directory) }
+            let store = ExecutionHistory(directory: directory)
+            let empty = try store.recent()
+            expect(empty.isEmpty, "历史：目录尚不存在时无记录")
+            let first = ExecutionRun(target: .desktopAgent, finalInput: "最终输入\n第二行",
+                                     voice: VoiceRunInput(rawTranscript: "原始转写", refinedTranscript: "润色文本", asrLatencyMs: 195))
+            let syntheticSecret = "synthetic-unlabelled-value"
+            let reply = "完整结果\n第二行"
+            try store.append(first, result: reply, elapsedMs: 319)
+            let second = ExecutionRun(target: .customWebhook, finalInput: "测试输入 \(syntheticSecret)")
+            try store.append(second, result: "部分结果\nCookie: sid=synthetic-cookie; session=second-cookie",
+                             error: "Authorization: Basic synthetic-auth\n失败详情", elapsedMs: 42, secrets: [syntheticSecret])
+            let records = try ExecutionHistory(directory: directory).recent()
+            expect(records.map(\.id) == [second.id, first.id], "历史：重新打开后按追加顺序倒序回读")
+            let success = records.last
+            expect(success?.target == .desktop && success?.status == .success && success?.rawTranscript == "原始转写"
+                   && success?.refinedTranscript == "润色文本" && success?.finalInput == first.finalInput
+                   && success?.resultText == reply && success?.errorMessage == nil && success?.asrLatencyMs == 195
+                   && success?.elapsedMs == 319, "历史：成功记录完整保留输入、输出和耗时")
+            let failed = records.first
+            expect(failed?.target == .webhook && failed?.status == .error
+                   && failed?.errorMessage?.contains("失败详情") == true && failed?.elapsedMs == 42,
+                   "历史：失败记录保留可读错误信息")
+            let ledger = directory.appendingPathComponent("runs.jsonl")
+            let formatter = ISO8601DateFormatter()
+            formatter.timeZone = .current
+            formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+            let day = formatter.string(from: first.startedAt).prefix(10)
+            let archive = directory.appendingPathComponent("\(day).md")
+            let jsonl = try String(contentsOf: ledger, encoding: .utf8)
+            let md = try String(contentsOf: archive, encoding: .utf8)
+            let combined = jsonl + md
+            expect([syntheticSecret, "synthetic-cookie", "second-cookie", "synthetic-auth"].allSatisfy { !combined.contains($0) }
+                   && jsonl.split(separator: "\n").count == 2 && md.contains("完整结果\n    第二行"),
+                   "历史：JSONL 每条一行，Markdown 保留多行，两个文件都不写入测试凭据")
+            func mode(_ url: URL) throws -> Int? {
+                try FileManager.default.attributesOfItem(atPath: url.path)[.posixPermissions] as? Int
+            }
+            let modes = try [directory, ledger, archive].map(mode)
+            expect(modes == [0o700, 0o600, 0o600], "历史：目录 0700，文件 0600")
+
+            let torn = try FileHandle(forWritingTo: ledger)
+            _ = try torn.seekToEnd()
+            try torn.write(contentsOf: Data("{\"id\":".utf8))
+            try torn.close()
+            try store.append(first, result: "更新结果", elapsedMs: 410)
+            let updated = try store.recent()
+            let limited = try store.recent(limit: 1)
+            expect(updated.map(\.id) == [first.id, second.id] && limited == Array(updated.prefix(1))
+                   && updated.first?.resultText == "更新结果" && updated.first?.elapsedMs == 410,
+                   "历史：残行不阻断追加，同一 ID 只回读最新结果，限制条数生效")
+        } catch {
+            expect(false, "历史：临时目录写入与回读失败（\((error as NSError).code)）")
+        }
+
         // 1. 正弦波 round-trip：RMS 误差应在满量程 5% 以内
         do {
             let n = 4000
@@ -1368,8 +1556,8 @@ enum SelfTest {
             let sink = StandaloneSpeechSink(minDurationSeconds: 0.25)
             var discarded = false
             var completedLen = 0
-            sink.onDiscardedShort = { discarded = true }
-            sink.onCompletedPCM = { data, _, _, _ in completedLen = data.count }
+            sink.onDiscardedShort = { _ in discarded = true }
+            sink.onCompletedPCM = { data, _, _, _, _ in completedLen = data.count }
             sink.streamStarted(sampleRate: 16000)
             sink.write([Int16](repeating: 100, count: 1000)) // 62.5ms < 250ms
             sink.streamStopped()
@@ -1390,6 +1578,41 @@ enum SelfTest {
                    "口头前缀「webhook」自动分流到自定义 Webhook 并剥离前缀")
             expect(VoiceRouteResolver.parseSpokenPrefix("桌面助手") == nil,
                    "仅口头前缀无正文时不发送")
+            expect(VoiceRouteResolver.parseSpokenPrefix("问分身，帮我看下那个 PR") == VoicePrefixResult(target: .twin, body: "帮我看下那个 PR"),
+                   "CZ-T1. 口头前缀「问分身，」→ 分身目标并剥离前缀")
+            expect(VoiceRouteResolver.parseSpokenPrefix("星期五，同步一下进度") == VoicePrefixResult(target: .friday, body: "同步一下进度"),
+                   "CZ-T1. 口头前缀「星期五，」→ Friday 目标并剥离前缀")
+            expect(VoiceRouteResolver.parseSpokenPrefix("Friday, status please") == VoicePrefixResult(target: .friday, body: "status please"),
+                   "CZ-T1. 英文前缀「Friday,」不区分大小写")
+            expect(VoiceRouteResolver.parseSpokenPrefix("问分身") == nil, "CZ-T1. 空正文不路由")
+            expect(VoiceTarget.friday.next() == .twin && VoiceTarget.window.next() == .friday && VoiceTarget.friday.previous() == .window,
+                   "CZ-T1. 目标轮转 friday → twin → … → window → friday 闭环")
+            expect(VoiceTarget.visibleTargets(webhookEnabled: false) == [.friday, .twin, .desktopAgent, .window]
+                   && VoiceTarget.visibleTargets(webhookEnabled: true) == VoiceTarget.allCases,
+                   "CZ-T1. 自定义 Webhook 未启用时不出现在顶部目标栏")
+            expect(VoiceTarget.desktopAgent.stepped(by: 1, within: VoiceTarget.visibleTargets(webhookEnabled: false)) == .window
+                   && VoiceTarget.window.stepped(by: 1, within: VoiceTarget.visibleTargets(webhookEnabled: false)) == .friday
+                   && VoiceTarget.twin.stepped(by: -1, within: VoiceTarget.visibleTargets(webhookEnabled: false)) == .friday,
+                   "CZ-T1. ◀▶ 切目标跳过未启用的自定义 Webhook")
+            expect(VoiceTarget.friday.chipName == "Friday" && VoiceTarget.customWebhook.chipName == "Webhook"
+                   && VoiceTarget.allCases.allSatisfy { !$0.chipName.isEmpty },
+                   "CZ-T1. 顶部目标胶囊为紧凑短标签")
+            expect(VoiceLoopSettings.from(settings: nil).defaultTarget == .friday, "CZ-T1. 无配置时默认 Friday 总控")
+            expect(TwinBridge.validateThreadId("00000000-0000-4000-8000-000000000001"), "CZ-T1. Friday 纯 UUID 线程 ID 合法")
+            expect(TwinBridge.validateThreadId("mcp:00000000-0000-4000-8000-000000000002"), "CZ-T1. 分身 mcp: 前缀线程 ID 合法")
+            expect(!TwinBridge.validateThreadId("mcp:123; rm -rf /") && !TwinBridge.validateSSHHost("agent-host && whoami"),
+                   "CZ-T1. 拒绝命令注入式线程 ID 与 SSH 主机")
+            if let args = try? TwinBridge.buildSendArguments(sshHost: "agent-host", threadId: "00000000-0000-4000-8000-000000000001") {
+                expect(args.contains("-o") && args.last?.contains("t3-user-send 00000000-0000-4000-8000-000000000001 - --json") == true,
+                       "CZ-T1. SSH 发送命令只经已配置主机 t3-user-send")
+            }
+            TwinBridge.send(text: "测试不发真消息 $(whoami)", config: TwinConfig(threadId: "00000000-0000-4000-8000-000000000001", sshHost: "agent-host", webURL: ""), dryRun: true) { res in
+                expect(res.ok && res.dryRun, "CZ-T1. dryRun 不启动任何进程")
+            }
+            if let reply = TwinBridge.parseLatestReply(from: Data(#"{"messages":[{"type":"assistant_message","status":"completed","itemId":"a1","text":"收到"}]}"#.utf8), baseline: nil) {
+                expect(reply.text == "收到", "CZ-T1. 解析分身最新完成回复")
+            }
+
             expect(VoiceRouteResolver.parseSpokenPrefix("普通输入文本") == VoicePrefixResult(target: nil, body: "普通输入文本"),
                    "普通文本保留当前默认目标")
         }
@@ -1460,10 +1683,10 @@ enum SelfTest {
 
             let defLoop = VoiceLoopSettings.from(settings: nil)
             expect(defLoop.confirmBeforeSend == true
-                   && defLoop.defaultTarget == .desktopAgent
+                   && defLoop.defaultTarget == .friday
                    && defLoop.windowAutoReturn == true
                    && defLoop.customWebhook.enabled == false,
-                   "缺省配置默认指向桌面助手且开启草稿确认，Webhook 默认关闭")
+                   "缺省配置默认指向 Friday 总控且开启草稿确认，Webhook 默认关闭")
         }
 
         // CZ-11. 口头前缀高亮与纯遥控器语音闭环状态机全路径
@@ -1895,7 +2118,7 @@ enum SelfTest {
                 tokenLoader: { _ in "mock-secret-token" }
             )
             let timeoutSem = DispatchSemaphore(value: 0)
-            let fastCfg = ASRRefineConfig(enabled: true, endpoint: ASRRefineConfig.defaultEndpoint, tokenPath: "/unused", timeoutSeconds: 0.05)
+            let fastCfg = ASRRefineConfig(enabled: true, endpoint: "http://127.0.0.1:8080/api/asr/refine", tokenPath: "/unused", timeoutSeconds: 0.05)
             _ = timeoutRefiner.refine(text: "测试超时", mode: "dictation", target: "window", config: fastCfg) { res in
                 probe.timeoutResult = res
                 timeoutSem.signal()
@@ -1981,15 +2204,57 @@ enum SelfTest {
             )
             MainActor.assumeIsolated {
                 var sentPayloads: [(VoiceTarget, String)] = []
-                let hud = VoiceHUDController(refiner: mockRefiner)
+                let hud = VoiceHUDController(refiner: mockRefiner, presentUI: false)
                 hud.defaultTargetProvider = { .desktopAgent }
                 hud.confirmBeforeSendProvider = { true }
                 hud.refineConfigProvider = {
-                    ASRRefineConfig(enabled: true, endpoint: ASRRefineConfig.defaultEndpoint, tokenPath: "/unused", timeoutSeconds: 3.5)
+                    ASRRefineConfig(enabled: true, endpoint: "http://127.0.0.1:8080/api/asr/refine", tokenPath: "/unused", timeoutSeconds: 3.5)
                 }
-                hud.onSendToAgent = { target, text, _ in
-                    sentPayloads.append((target, text))
+                hud.onSendToAgent = { run, _, _ in
+                    sentPayloads.append((run.target, run.finalInput))
+                    expect(run.voice.rawTranscript == "在润色中直接发送" && run.voice.asrLatencyMs == 80,
+                           "历史保留发出时的原始转写与 ASR 延迟")
                 }
+
+                let lines = (1...8).map { "第\($0)行：确认会议时间和材料。" }.joined(separator: "\n")
+                let short = VoiceHUDController.contentHeight("草稿", visibleHeight: 800)
+                let eight = VoiceHUDController.contentHeight(lines, visibleHeight: 800)
+                let wrapped = VoiceHUDController.contentHeight(String(repeating: "自然换行", count: 50), visibleHeight: 800)
+                let capped = VoiceHUDController.contentHeight(String(repeating: lines, count: 10), visibleHeight: 800)
+                expect(short == 54 && eight >= 8 * 20 && wrapped > short && eight < capped
+                       && capped + VoiceHUDController.chromeHeight == 440, "HUD：真实换行与八行草稿增高，超长内容限在可用屏高 55%")
+                hud.showListening()
+                let initial = hud.panelFrame
+                hud.updatePartialResult(text: lines, engine: .httpASR)
+                let expanded = hud.panelFrame
+                let writes = hud.frameUpdateCount
+                hud.updatePartialResult(text: "较短的中间结果", engine: .httpASR)
+                hud.updatePartialResult(text: lines, engine: .httpASR)
+                hud.setReleaseTail(true)
+                hud.showRecognizing()
+                hud.handleASRResult(text: lines, engine: .httpASR, latencyMs: 110)
+                expect((expanded?.height ?? 0) > (initial?.height ?? .infinity) && expanded?.origin == initial?.origin
+                       && hud.panelFrame == expanded && hud.frameUpdateCount == writes,
+                       "HUD：录音回修、收尾、识别、草稿和润色中不重复写 frame，底边固定")
+                let ok = HTTPURLResponse(url: URL(string: "http://127.0.0.1:8080/api/asr/refine")!, statusCode: 200,
+                                         httpVersion: nil, headerFields: nil)!
+                harness.requests[0].completion(Data(#"{"ok":true,"text":"确认会议。","refined":true,"provider":"cf"}"#.utf8), ok, nil)
+                for _ in 0..<50 {
+                    // 回调投递到主队列：状态到达即停止，避免固定时长等待造成边界失败。
+                    RunLoop.main.run(until: Date().addingTimeInterval(0.01))
+                    if hud.state.existingDraftText != lines { break }
+                }
+                expect(hud.state.existingDraftText == "确认会议。" && hud.panelFrame == expanded && hud.frameUpdateCount == writes,
+                       "HUD：短润色稿不缩回长原文的窗口")
+                for expected in [lines, "确认会议。"] {
+                    hud.handleRemoteKey(ButtonEvent(key: .menu, isDown: true, timeNs: 0))
+                    hud.handleRemoteKey(ButtonEvent(key: .menu, isDown: false, timeNs: 0))
+                    expect(hud.state.existingDraftText == expected && hud.panelFrame == expanded && hud.frameUpdateCount == writes,
+                           "HUD：Menu 对比只替换正文，不改变窗口或重发 frame")
+                }
+                hud.hide()
+                harness.requests.removeAll()
+                harness.cancelCount = 0
 
                 hud.showListening()
                 hud.handleASRResult(text: "在润色中直接发送", engine: .httpASR, latencyMs: 80)
@@ -2013,7 +2278,7 @@ enum SelfTest {
                 hud.showListening()
                 hud.handleASRResult(text: "报错保留原文", engine: .httpASR, latencyMs: 90)
                 expect(harness.requests.count == 1, "场景4：发起 refine")
-                let url = URL(string: ASRRefineConfig.defaultEndpoint)!
+                let url = URL(string: "http://127.0.0.1:8080/api/asr/refine")!
                 let resp500 = HTTPURLResponse(url: url, statusCode: 500, httpVersion: nil, headerFields: nil)!
                 harness.requests[0].completion(Data(), resp500, nil)
                 RunLoop.main.run(until: Date().addingTimeInterval(0.05))
@@ -2744,6 +3009,8 @@ enum SelfTest {
                 }
                 let scriptBody = """
                 #!/bin/sh
+                case "$*" in *synthetic-excerpt*) exit 4;; esac
+                /usr/bin/grep -q 'synthetic-excerpt' || exit 5
                 echo '{"type":"system","subtype":"init","model":"mock-claude"}'
                 echo '{"type":"assistant","message":{"content":[{"type":"tool_use","name":"mcp__desktop__desktop_observe","input":{}}]}}'
                 echo '{"type":"result","is_error":false,"num_turns":1,"result":"桌面状态正常"}'
@@ -2764,13 +3031,16 @@ enum SelfTest {
                 let runResBox = OSAllocatedUnfairLock<CUAExecutionResult?>(initialState: nil)
                 let runSem = DispatchSemaphore(value: 0)
                 runner.run(
-                    prompt: "检查桌面",
+                    prompt: "检查桌面\n\n[当前屏幕上下文]\n摘录: synthetic-excerpt",
                     config: runnerCfg,
                     onProgress: { ev in progBox.withLock { $0.append(ev) } },
                     completion: { res in runResBox.withLock { $0 = res }; runSem.signal() }
                 )
                 _ = runSem.wait(timeout: .now() + 5)
                 let runRes = runResBox.withLock { $0 }
+                let audit = try? String(contentsOfFile: runnerLog, encoding: .utf8)
+                expect(runRes?.ok == true && audit?.contains("synthetic-excerpt") == false,
+                       "L1：桌面助手经 stdin 接收，参数和审计不含摘录")
                 let progEvents = progBox.withLock { $0 }
                 let hasStep = progEvents.contains {
                     if case .step(1, 10, "正在查看屏幕…") = $0 { return true }

@@ -79,6 +79,8 @@ python3 scripts/test_cua_mcp.py
 
 ### 2. 配置接口与 Token
 
+遥控器独立语音模式下，`settings.voiceReleaseTailMs` 控制松键后继续接收蓝牙尾帧的时长（默认 `1500` 毫秒，限制在 `0…3000`，设 `0` 即松即停）。热重载后下次松键生效。显示「收尾中…」时重按可续录，返回 / Esc 可丢弃。本机只能补收遥控器实际传来的音频。
+
 参考 `config.example.json` 写入 `~/Library/Application Support/OpenXiaomiRemote/config.json`，并将密钥以 `0600` 权限存放在 `~/.config/open-xiaomi-remote/` 下：
 
 ```bash

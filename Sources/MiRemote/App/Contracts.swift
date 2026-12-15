@@ -222,6 +222,9 @@ struct MappingConfig: Codable {
         // —— 独立语音底座（standalone_asr）与 AI 出口配置（nil = 默认值） ——
         /// 语音管道模式："standalone_asr"（默认，零虚拟声卡依赖）| "legacy_ime"（旧链路）
         var voiceMode: String? = nil
+        /// 独立遥控器语音松键后接收尾帧的时长，0 为立即停止。
+        var voiceReleaseTailMs: Int? = nil
+        var releaseTailMs: Int { min(3000, max(0, voiceReleaseTailMs ?? 1500)) }
         /// HTTP/OpenAI 兼容 ASR 接口地址（nil = https://api.example.com/api/asr/transcribe）
         var asrEndpoint: String? = nil
         /// HTTP ASR Bearer Token 文件路径（nil = ~/.config/open-xiaomi-remote/asr-api.token）
@@ -230,17 +233,29 @@ struct MappingConfig: Codable {
         var globalVoiceHotkey: String? = nil
         /// 直通 AI Agent 触发策略："layer2_voice"（默认：控制模式按语音键直通）| "prefix_only" | "always_agent"
         var agentVoiceTrigger: String? = nil
+        /// 数字分身 T3 线程 ID（nil = 未配置；支持纯 UUID 或 mcp:<uuid>）
+        var twinThreadId: String? = nil
+        /// Friday / 分身所在 SSH 别名（nil = 未配置，须有免密登录）
+        var twinSSHHost: String? = nil
+        /// 分身 T3 Web 打开链接（nil = 未配置）
+        var twinWebURL: String? = nil
+        /// Friday 总控 T3 线程 ID（nil = 未配置）
+        var fridayThreadId: String? = nil
+        /// Friday 总控 T3 Web 打开链接（nil = 未配置）
+        var fridayWebURL: String? = nil
         // —— 纯遥控器语音闭环配置（nil = 默认值） ——
         /// 是否开启草稿确认流（nil = true：识别后停在草稿等 OK 发送）
         var voiceConfirmBeforeSend: Bool? = nil
-        /// 默认语音发送出口（nil = "desktopAgent"；可选 "desktopAgent" / "customWebhook" / "window"）
+        /// 默认语音发送出口（nil = "friday"；可选 "friday" / "twin" / "desktopAgent" / "customWebhook" / "window"）
         var defaultVoiceTarget: String? = nil
         /// 选择「当前窗口」并按 OK 发送时，注入文本后是否自动补发 Return（nil = true）
         var windowAutoReturn: Bool? = nil
         /// 发送后是否等待回复输出（nil = false：纯异步极速收起）
         var voiceWaitForReply: Bool? = nil
-        /// 异步 ASR 润色配置（nil = 默认启用，3.5s 超时）
+        /// 异步 ASR 润色配置（nil = 未配置 endpoint 时不润色，3.5s 超时；示例 http://127.0.0.1:8080/api/asr/refine）
         var asrRefine: ASRRefineSettings? = nil
+        /// 屏幕上下文受限关键词（命中则不自动附带给远程 Agent；nil = 内置通用词 confidential/internal）
+        var screenContextRestrictedKeywords: [String]? = nil
         /// 桌面助手（Computer Use 底座）配置：内置原子通道 + 外部 Agent CLI 驱动
         var desktopAgent: DesktopAgentSettings? = nil
         /// 可选通用自定义 AI Webhook 配置（默认关闭）
@@ -299,7 +314,10 @@ protocol ATVVBridgeDelegate: AnyObject {
     func atvvConnected(deviceName: String)
     func atvvDisconnected(error: String?)
     func atvvVoiceStarted()                            // 收到 0x04 流开始
-    func atvvVoiceStopped()                            // 收到 0x00 流结束
+    func atvvVoiceStopped()                            // 收尾结束后交付 PCM
+    var remoteSpeechSession: UInt64? { get }
+    func atvvVoiceResumed()
+    func atvvVoiceCancelled()
     /// 一帧完整 ADPCM 数据（已按帧长切好，未解码）；sync 非 nil 表示先用它重置解码器
     func atvvAudioFrame(_ frame: Data, sync: (predictor: Int16, stepIndex: Int)?)
 }

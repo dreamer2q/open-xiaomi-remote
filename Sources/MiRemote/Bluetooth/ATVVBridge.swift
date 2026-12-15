@@ -135,6 +135,42 @@ final class ATVVBridge: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate
     private var micOpenPending = false
 
     private var streaming = false
+    // All stream transitions (including timer expiry and HUD cancellation) run on queue.
+    private var releaseTailMs = MappingConfig.Settings().releaseTailMs
+    private var tailWork: DispatchWorkItem?
+    private var tailGeneration: UInt64 = 0
+    private var awaitingRestart = false
+    var onReleaseTail: ((UInt64, Bool) -> Void)?
+    var onRemoteCancel: ((UInt64) -> Void)?
+
+    func configureReleaseTail(_ settings: MappingConfig.Settings) {
+        let delay = settings.releaseTailMs
+        queue.async { self.releaseTailMs = delay }
+    }
+
+    func cancelRemoteRecording(session: UInt64) {
+        queue.async { [weak self] in
+            guard let self, self.streaming, self.delegate?.remoteSpeechSession == session else { return }
+            self.abortRecording()
+            self.sendMicClose()
+        }
+    }
+
+    private func invalidateTail() {
+        tailGeneration &+= 1
+        tailWork?.cancel()
+        tailWork = nil
+        awaitingRestart = false
+    }
+
+    private func abortRecording() {
+        invalidateTail()
+        if streaming, let session = delegate?.remoteSpeechSession {
+            delegate?.atvvVoiceCancelled()
+            onRemoteCancel?(session)
+        }
+        streaming = false
+    }
 
     // MARK: - 音频切帧
 
@@ -157,11 +193,11 @@ final class ATVVBridge: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate
 
     // MARK: - 生命周期
 
-    init(delegate: ATVVBridgeDelegate?) {
+    init(delegate: ATVVBridgeDelegate?, offline: Bool = false) {
         self.delegate = delegate
         super.init()
         // 在专用 queue 上创建 central，delegate 回调都落到该 queue。
-        central = CBCentralManager(delegate: self, queue: queue)
+        if !offline { central = CBCentralManager(delegate: self, queue: queue) }
     }
 
     /// 开始扫描/连接。可在 central 尚未 poweredOn 时调用——就绪后自动接续。
@@ -219,6 +255,7 @@ final class ATVVBridge: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate
     }
 
     private func resetSessionState() {
+        abortRecording()
         batteryRefreshWork?.cancel()
         batteryRefreshWork = nil
         batteryChar = nil
@@ -230,7 +267,6 @@ final class ATVVBridge: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate
         capsRequested = false
         capsReady = false
         micOpenPending = false
-        streaming = false
         pendingSync = nil
         headerMode = false
         frameFormatProbed = false
@@ -501,6 +537,13 @@ final class ATVVBridge: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate
 
         case 0x08: // 用户按下语音键，请求开麦
             log("MIC_REQUEST (0x08)")
+            if tailWork != nil, !awaitingRestart, let session = delegate?.remoteSpeechSession {
+                // A new press can precede AUDIO_START. Supersede the old deadline immediately.
+                invalidateTail()
+                awaitingRestart = true
+                onReleaseTail?(session, false)
+                scheduleStop(after: 1000) // failed restart: never leave an open stream indefinitely
+            }
             // S8：能力帧尚未就绪时暂存请求，caps 完成后补发 MIC_OPEN。
             if capsReady {
                 sendMicOpen()
@@ -562,6 +605,8 @@ final class ATVVBridge: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate
     }
 
     private func handleStreamStart(_ b: [UInt8]) {
+        let continuing = streaming && delegate?.remoteSpeechSession != nil
+        invalidateTail()
         sessionID = ATVVBridge.parseStreamSessionID(b)
         streaming = true
         pendingSync = nil
@@ -571,7 +616,12 @@ final class ATVVBridge: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate
         waitingForResync = false
         accumulator = FrameAccumulator(frameSize: capsFrameLen)
         log("AUDIO_START sessionID=\(hex16(sessionID))")
-        delegate?.atvvVoiceStarted()
+        if continuing, let session = delegate?.remoteSpeechSession {
+            delegate?.atvvVoiceResumed()
+            onReleaseTail?(session, false)
+        } else {
+            delegate?.atvvVoiceStarted()
+        }
     }
 
     private func handleSyncFrame(_ b: [UInt8]) {
@@ -596,13 +646,33 @@ final class ATVVBridge: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate
     }
 
     private func handleStreamStop() {
-        // 实机发现：MIC_CLOSE 会引来遥控器再回一个 0x00，若不加门控会无限乒乓。
-        // 只有"流进行中"的第一个 0x00 才算数，其余静默忽略。
-        guard streaming else { return }
+        // Repeated 0x00 (including MIC_CLOSE acknowledgement) must not extend the deadline.
+        guard streaming, tailWork == nil else { return }
+        guard releaseTailMs > 0, let session = delegate?.remoteSpeechSession else {
+            finishRecording()
+            return
+        }
+        onReleaseTail?(session, true)
+        scheduleStop(after: releaseTailMs)
+    }
+
+    private func scheduleStop(after milliseconds: Int) {
+        tailGeneration &+= 1
+        let token = tailGeneration
+        let work = DispatchWorkItem { [weak self] in
+            guard let self, self.tailGeneration == token, self.streaming else { return }
+            self.finishRecording()
+        }
+        tailWork = work
+        queue.asyncAfter(deadline: .now() + .milliseconds(milliseconds), execute: work)
+    }
+
+    private func finishRecording() {
+        invalidateTail()
         streaming = false
         log("AUDIO_STOP")
-        delegate?.atvvVoiceStopped()
         sendMicClose()
+        delegate?.atvvVoiceStopped()
     }
 
     private func sendMicClose() {
@@ -615,7 +685,7 @@ final class ATVVBridge: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate
     // MARK: - 音频帧
 
     private func handleAudio(_ data: Data) {
-        // C2：0x04 之前 / 0x00 之后到达的音频帧一律丢弃（非流内数据）。
+        // 收尾期仍接收已在途帧；真正关闭后丢弃。
         guard streaming else { return }
 
         // C5：帧长错乱后进入等待重同步——丢弃所有音频，直到 0x0A 重新对齐。
@@ -714,5 +784,16 @@ final class ATVVBridge: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate
     private func hex16(_ v: UInt16) -> String { String(format: "0x%04X", v) }
     private func hexBytes(_ b: [UInt8]) -> String {
         b.map { String(format: "%02X", $0) }.joined(separator: " ")
+    }
+}
+
+// Replay real frame handlers without creating a Bluetooth central or touching hardware.
+extension ATVVBridge {
+    func replayForTest(control: [UInt8] = [], frames: Int = 0) {
+        precondition(central == nil)
+        queue.sync {
+            if !control.isEmpty { handleControl(Data(control)) }
+            for _ in 0..<frames { handleAudio(Data(repeating: 0x11, count: capsFrameLen)) }
+        }
     }
 }

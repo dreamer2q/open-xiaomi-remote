@@ -226,11 +226,25 @@ while let argument = args.first {
             let cfg = DesktopAgentConfig.from(settings: settings)
             let sem = DispatchSemaphore(value: 0)
             let resultBox = OSAllocatedUnfairLock<CUAExecutionResult?>(initialState: nil)
-            ExternalAgentRunner().run(prompt: prompt, config: cfg) { res in
+            let history = ExecutionHistory()
+            let run = ExecutionRun(target: .desktopAgent, finalInput: prompt)
+            let tokenPaths = Set([StandaloneASRConfig.from(settings: settings).tokenPath,
+                                  ASRRefineConfig.from(settings: settings).tokenPath,
+                                  CustomWebhookConfig.from(settings: settings).tokenPath])
+            let secrets = tokenPaths.compactMap { CustomWebhookBridge.loadToken(from: $0) }
+                + ExecutionHistory.environmentSecrets()
+            let runner = ExternalAgentRunner()
+            runner.run(prompt: prompt, config: cfg) { res in
+                do {
+                    try history.append(run, result: res.message, error: res.ok ? nil : res.message,
+                                       elapsedMs: res.totalDurationMs, secrets: secrets)
+                } catch { log("执行历史写入失败（\((error as NSError).code)）") }
                 resultBox.withLock { $0 = res }
                 sem.signal()
             }
-            _ = sem.wait(timeout: .now() + cfg.timeoutSeconds + 5)
+            withExtendedLifetime(runner) {
+                _ = sem.wait(timeout: .now() + cfg.timeoutSeconds + 5)
+            }
             guard let res = resultBox.withLock({ $0 }) else {
                 FileHandle.standardError.write("✕ 桌面助手执行超时\n".data(using: .utf8)!)
                 exit(1)

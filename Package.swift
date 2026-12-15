@@ -7,7 +7,8 @@ let package = Package(
     targets: [
         .executableTarget(
             name: "OpenXiaomiRemote",
-            path: "Sources/MiRemote"
+            path: "Sources/MiRemote",
+            swiftSettings: [.swiftLanguageMode(.v5)]
         ),
     ]
 )
