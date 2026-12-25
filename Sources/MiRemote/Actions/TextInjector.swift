@@ -100,42 +100,73 @@ enum TextInjector {
         pasteboard.setString(text, forType: .string)
     }
 
-    private static func postCommandV() {
-        let src = CGEventSource(stateID: .combinedSessionState)
+    // MARK: - 纯构建函数（供 SelfTest 在不 post 的情况下断言事件属性）
+
+    /// 构造 ⌘V 的 down/up 事件。使用 .privateState 隔离修饰键状态，避免继承/污染系统 .combinedSessionState。
+    /// down/up 都显式携带 .maskCommand（macOS 要求 ⌘V 的 up 也带 cmd 才能被 Chrome/Electron 正确识别为粘贴）。
+    static func makeCommandVEvents(source: CGEventSource? = nil) -> (down: CGEvent, up: CGEvent)? {
+        let src = source ?? CGEventSource(stateID: .privateState)
         let vKeyCode: CGKeyCode = 9 // kVK_ANSI_V
         guard let down = CGEvent(keyboardEventSource: src, virtualKey: vKeyCode, keyDown: true),
-              let up = CGEvent(keyboardEventSource: src, virtualKey: vKeyCode, keyDown: false) else { return }
+              let up = CGEvent(keyboardEventSource: src, virtualKey: vKeyCode, keyDown: false) else { return nil }
         down.flags = .maskCommand
         up.flags = .maskCommand
+        return (down, up)
+    }
+
+    /// 构造 Return 的 down/up 事件。使用 .privateState 并强制清空所有修饰位，
+    /// 杜绝 ⌘V 后 60ms 补发的 Return 继承 HID/session 残留的 Command 修饰位，
+    /// 避免误触发 Electron / Web 客户端的 mod+Enter（如发送并切换会话）快捷键。
+    static func makeReturnEvents(source: CGEventSource? = nil) -> (down: CGEvent, up: CGEvent)? {
+        let src = source ?? CGEventSource(stateID: .privateState)
+        let returnKeyCode: CGKeyCode = 36 // kVK_Return
+        guard let down = CGEvent(keyboardEventSource: src, virtualKey: returnKeyCode, keyDown: true),
+              let up = CGEvent(keyboardEventSource: src, virtualKey: returnKeyCode, keyDown: false) else { return nil }
+        down.flags = []
+        up.flags = []
+        return (down, up)
+    }
+
+    /// 构造 Unicode 直注 down/up 事件，使用 .privateState 并显式清空所有修饰位。
+    static func makeUnicodeEvents(chunk: Array<UInt16>.SubSequence,
+                                  source: CGEventSource? = nil) -> (down: CGEvent, up: CGEvent)? {
+        let src = source ?? CGEventSource(stateID: .privateState)
+        guard let down = CGEvent(keyboardEventSource: src, virtualKey: 0, keyDown: true),
+              let up = CGEvent(keyboardEventSource: src, virtualKey: 0, keyDown: false) else { return nil }
+        down.flags = []
+        up.flags = []
+        let buf = Array(chunk)
+        buf.withUnsafeBufferPointer { ptr in
+            down.keyboardSetUnicodeString(stringLength: buf.count, unicodeString: ptr.baseAddress)
+            up.keyboardSetUnicodeString(stringLength: buf.count, unicodeString: ptr.baseAddress)
+        }
+        return (down, up)
+    }
+
+    // MARK: - 真实投递（调用纯构建函数后 post 到 HID）
+
+    private static func postCommandV() {
+        guard let (down, up) = makeCommandVEvents() else { return }
         down.post(tap: .cghidEventTap)
         up.post(tap: .cghidEventTap)
     }
 
     /// 补发 Return 键完成当前窗口消息发送（kVK_Return = 36）。
     static func postReturn() {
-        let src = CGEventSource(stateID: .combinedSessionState)
-        let returnKeyCode: CGKeyCode = 36 // kVK_Return
-        guard let down = CGEvent(keyboardEventSource: src, virtualKey: returnKeyCode, keyDown: true),
-              let up = CGEvent(keyboardEventSource: src, virtualKey: returnKeyCode, keyDown: false) else { return }
+        guard let (down, up) = makeReturnEvents() else { return }
         down.post(tap: .cghidEventTap)
         up.post(tap: .cghidEventTap)
     }
 
     @discardableResult
     static func postUnicodeString(_ text: String) -> Bool {
-        let src = CGEventSource(stateID: .combinedSessionState)
         let utf16 = Array(text.utf16)
         guard !utf16.isEmpty else { return true }
         let chunkSize = 20
         var i = 0
         while i < utf16.count {
-            let chunk = Array(utf16[i..<min(i + chunkSize, utf16.count)])
-            guard let down = CGEvent(keyboardEventSource: src, virtualKey: 0, keyDown: true),
-                  let up = CGEvent(keyboardEventSource: src, virtualKey: 0, keyDown: false) else { return false }
-            chunk.withUnsafeBufferPointer { buf in
-                down.keyboardSetUnicodeString(stringLength: chunk.count, unicodeString: buf.baseAddress)
-                up.keyboardSetUnicodeString(stringLength: chunk.count, unicodeString: buf.baseAddress)
-            }
+            let chunk = utf16[i..<min(i + chunkSize, utf16.count)]
+            guard let (down, up) = makeUnicodeEvents(chunk: chunk) else { return false }
             down.post(tap: .cghidEventTap)
             up.post(tap: .cghidEventTap)
             i += chunkSize

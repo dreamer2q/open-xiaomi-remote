@@ -479,17 +479,11 @@ final class DesktopActuator: DesktopActuating {
     static func postUnicodeToPid(_ text: String, pid: Int32) -> Bool {
         let utf16 = Array(text.utf16)
         guard !utf16.isEmpty else { return true }
-        let src = CGEventSource(stateID: .combinedSessionState)
         let chunkSize = 20
         var i = 0
         while i < utf16.count {
-            let chunk = Array(utf16[i..<min(i + chunkSize, utf16.count)])
-            guard let down = CGEvent(keyboardEventSource: src, virtualKey: 0, keyDown: true),
-                  let up = CGEvent(keyboardEventSource: src, virtualKey: 0, keyDown: false) else { return false }
-            chunk.withUnsafeBufferPointer { buf in
-                down.keyboardSetUnicodeString(stringLength: chunk.count, unicodeString: buf.baseAddress)
-                up.keyboardSetUnicodeString(stringLength: chunk.count, unicodeString: buf.baseAddress)
-            }
+            let chunk = utf16[i..<min(i + chunkSize, utf16.count)]
+            guard let (down, up) = TextInjector.makeUnicodeEvents(chunk: chunk) else { return false }
             down.postToPid(pid)
             up.postToPid(pid)
             i += chunkSize
@@ -499,7 +493,7 @@ final class DesktopActuator: DesktopActuating {
     }
 
     static func postKeyToPid(_ keyCode: CGKeyCode, flags: CGEventFlags, pid: Int32) {
-        let src = CGEventSource(stateID: .combinedSessionState)
+        let src = CGEventSource(stateID: .privateState)
         guard let down = CGEvent(keyboardEventSource: src, virtualKey: keyCode, keyDown: true),
               let up = CGEvent(keyboardEventSource: src, virtualKey: keyCode, keyDown: false) else { return }
         down.flags = flags

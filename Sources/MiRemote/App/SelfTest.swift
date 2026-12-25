@@ -2045,6 +2045,78 @@ enum SelfTest {
                    "config.json 显式修改 defaultVoiceTarget 后热重载同步更新为 window")
         }
 
+        // CZ-13. TextInjector 合成事件修饰位隔离：⌘V 后补发的 Return 必须零修饰，
+        // 防止继承残留 Command 修饰位触发客户端 mod+Enter（发送并切换会话）。
+        // 全部在内存中构造 CGEvent，不 post 到 HID，零副作用。
+        do {
+            func hasAnyModifier(_ f: CGEventFlags) -> Bool {
+                return f.contains(.maskCommand) || f.contains(.maskShift)
+                    || f.contains(.maskAlternate) || f.contains(.maskControl)
+                    || f.contains(.maskSecondaryFn)
+            }
+
+            // 1) 单次 Return：键码 36，down/up 都不得携带任何修饰位
+            if let r = TextInjector.makeReturnEvents() {
+                expect(r.down.getIntegerValueField(.keyboardEventKeycode) == 36
+                       && r.up.getIntegerValueField(.keyboardEventKeycode) == 36
+                       && r.down.type == .keyDown && r.up.type == .keyUp,
+                       "CZ-13 Return 事件键码与 keyDown/keyUp 类型正确")
+                expect(r.down.flags.isEmpty && r.up.flags.isEmpty && !hasAnyModifier(r.down.flags) && !hasAnyModifier(r.up.flags),
+                       "CZ-13 Return 单发 down/up flags 完全为空")
+            } else {
+                expect(false, "CZ-13 makeReturnEvents 返回 nil")
+            }
+
+            // 2) ⌘V 的 down/up 仅携带 .maskCommand，不混杂其他修饰位
+            if let v = TextInjector.makeCommandVEvents() {
+                expect(v.down.getIntegerValueField(.keyboardEventKeycode) == 9
+                       && v.up.getIntegerValueField(.keyboardEventKeycode) == 9,
+                       "CZ-13 ⌘V 事件键码为 kVK_ANSI_V(9)")
+                expect(v.down.flags.contains(.maskCommand),
+                       "CZ-13 ⌘V down 携带 .maskCommand")
+                expect(v.up.flags.contains(.maskCommand),
+                       "CZ-13 ⌘V up 携带 .maskCommand（Chrome/Electron 粘贴兼容性）")
+                expect(!v.down.flags.contains(.maskShift) && !v.down.flags.contains(.maskControl)
+                       && !v.down.flags.contains(.maskAlternate) && !v.up.flags.contains(.maskShift)
+                       && !v.up.flags.contains(.maskControl) && !v.up.flags.contains(.maskAlternate),
+                       "CZ-13 ⌘V down/up 不混杂其他修饰键")
+            } else {
+                expect(false, "CZ-13 makeCommandVEvents 返回 nil")
+            }
+
+            // 3) 核心回归场景：连续构造 ⌘V 后紧跟 Return（含共享 source 与 .combinedSessionState 源），
+            //    Return 的 down/up 仍必须零修饰，彻底拦截 mod+Enter 误切会话
+            let sharedPrivateSrc = CGEventSource(stateID: .privateState)
+            if let _ = TextInjector.makeCommandVEvents(source: sharedPrivateSrc),
+               let rShared = TextInjector.makeReturnEvents(source: sharedPrivateSrc),
+               let rCombined = TextInjector.makeReturnEvents(source: CGEventSource(stateID: .combinedSessionState)),
+               let rFresh = TextInjector.makeReturnEvents() {
+                expect(!hasAnyModifier(rShared.down.flags) && !hasAnyModifier(rShared.up.flags)
+                       && rShared.down.flags.isEmpty && rShared.up.flags.isEmpty,
+                       "CZ-13 ⌘V 之后同源紧跟的 Return down/up 零修饰")
+                expect(!hasAnyModifier(rCombined.down.flags) && !hasAnyModifier(rCombined.up.flags)
+                       && rCombined.down.flags.isEmpty && rCombined.up.flags.isEmpty,
+                       "CZ-13 显式传入 .combinedSessionState 时 Return down/up 仍强制归零")
+                expect(!hasAnyModifier(rFresh.down.flags) && !hasAnyModifier(rFresh.up.flags)
+                       && rFresh.down.flags.isEmpty && rFresh.up.flags.isEmpty,
+                       "CZ-13 ⌘V 之后默认 .privateState 构造的 Return down/up 零修饰")
+            } else {
+                expect(false, "CZ-13 ⌘V→Return 链构造失败")
+            }
+
+            // 4) Unicode 直注 down/up（含传入 .combinedSessionState）也不得携带任何修饰位
+            let sampleUTF16 = Array("hello".utf16)
+            if let u = TextInjector.makeUnicodeEvents(chunk: sampleUTF16[...]),
+               let uCombined = TextInjector.makeUnicodeEvents(chunk: sampleUTF16[...],
+                                                              source: CGEventSource(stateID: .combinedSessionState)) {
+                expect(u.down.flags.isEmpty && u.up.flags.isEmpty
+                       && uCombined.down.flags.isEmpty && uCombined.up.flags.isEmpty,
+                       "CZ-13 Unicode 事件 down/up flags 完全为空")
+            } else {
+                expect(false, "CZ-13 makeUnicodeEvents 返回 nil")
+            }
+        }
+
         // MM-3. 鼠标模式多显示器跨屏钳位（左右/上下/错位 L 形/越界最近屏）
         do {
             let main = CGRect(x: 0, y: 0, width: 1920, height: 1080)
